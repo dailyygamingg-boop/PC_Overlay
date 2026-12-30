@@ -1,3 +1,5 @@
+> **Neu / New:** Version in [Blood](https://github.com/anomalyco/blood): siehe / see [`blood/`](blood/README.md).
+
 ##German
 
 # PC_Overlay

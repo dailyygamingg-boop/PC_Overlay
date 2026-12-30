@@ -1,0 +1,75 @@
+/// Gemeinsamer Zustand aller Worker.
+namespace pcoverlay
+
+/// Konfiguration mit Versionsnummer, damit gleichzeitige Änderungen sich nicht überschreiben.
+pub struct Snapshot {
+    pub config: Config
+    pub version: u64
+}
+
+/// Eine laufende Übertragung an den Browser.
+pub struct Transfer {
+    pub path: str
+    pub temp: bool
+    pub at: u64 = 0
+}
+
+pub shareable service State {
+    fn runtime() -> Runtime
+    fn snapshot() -> Snapshot
+    /// Speichert `cfg`; false, wenn seit `version` jemand anders gespeichert hat.
+    fn store(move cfg: Config, version: u64) -> bool fails { std.sys.IoError }
+    fn next_id() -> u64
+    fn begin(conn: u64, move t: Transfer)
+    fn progress(conn: u64) -> Option<Transfer>
+    fn advance(conn: u64, n: u64)
+    fn end(conn: u64) -> Option<Transfer>
+}
+
+priv struct Shelf {
+    config: Config
+    version: u64 = 0
+    ids: u64 = 0
+    transfers: Map<u64, Transfer> = Map.new()
+}
+
+priv fn new_shelf(move config: Config) -> std.sync.Mutex<Shelf> {
+    std.sync.Mutex.new(Shelf { config: move config })
+}
+
+pub layer State.Live(move cfg: Config, move path: str, move rt: Runtime): State needs { std.sys.Fs } {
+    let shelf: std.sync.Mutex<Shelf> = new_shelf(move cfg)
+
+    fn runtime() -> Runtime { rt.clone() }
+    fn snapshot() -> Snapshot {
+        shelf.with { s => Snapshot { config: s.config.clone(), version: s.version } }
+    }
+    fn store(move next: Config, version: u64) -> bool fails { std.sys.IoError } {
+        shelf.with { mut s =>
+            if s.version != version {
+                false
+            } else {
+                save_config(path, next)?
+                s.config = move next
+                s.version += 1
+                true
+            }
+        }
+    }
+    fn next_id() -> u64 {
+        shelf.with { mut s =>
+            s.ids += 1
+            s.ids
+        }
+    }
+    fn begin(conn: u64, move t: Transfer) { shelf.with { mut s => s.transfers.insert(conn, move t) } }
+    fn progress(conn: u64) -> Option<Transfer> { shelf.with { s => s.transfers.lookup(conn) } }
+    fn advance(conn: u64, n: u64) {
+        shelf.with { mut s =>
+            if s.transfers.lookup(conn) is .Some(t) {
+                s.transfers.insert(conn, Transfer { path: t.path.clone(), temp: t.temp, at: t.at + n })
+            }
+        }
+    }
+    fn end(conn: u64) -> Option<Transfer> { shelf.with { mut s => s.transfers.remove(conn) } }
+}

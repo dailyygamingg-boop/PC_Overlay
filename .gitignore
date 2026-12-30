@@ -1,6 +1,8 @@
 # PC Overlay: enthält Passwörter im Klartext
 config.json
 .pcoverlay-config-*
+config.json.tmp
+known_hosts
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

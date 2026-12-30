@@ -1,0 +1,173 @@
+/// Führt Shell-Skripte aus, lokal über `sh` und auf anderen Rechnern über das `ssh` des Systems.
+///
+/// SSH-Verbindungen bleiben über einen Control-Socket offen. Passwörter gehen nur über die
+/// Umgebung und stdin, nie über Befehlszeilen, damit sie nicht in der Prozessliste stehen.
+namespace pcoverlay
+
+/// Laufzeitdaten, die sich nach dem Start nicht ändern.
+pub struct Runtime {
+    /// Privates Verzeichnis (0700) für Sockets, Askpass-Skript und Zwischendateien.
+    pub dir: str
+    pub known_hosts: str
+    pub env: Vec<str>
+    pub is_root: bool
+}
+
+/// Wo ein Befehl läuft.
+pub enum Host {
+    Local
+    Remote(Target)
+}
+
+pub struct Job {
+    pub script: str
+    pub sudo: bool = false
+    /// Datei, die der Befehl als stdin bekommt (leer = /dev/null).
+    pub stdin: str = ""
+    /// Datei für stdout (leer = im Speicher auffangen).
+    pub stdout: str = ""
+    pub timeout_s: u64 = 30
+}
+
+pub struct Ran {
+    pub code: i64
+    pub out: Vec<u8>
+    pub err: str
+    pub timed_out: bool = false
+}
+
+pub fn Ran.ok(r: Ran) -> bool { r.code == 0 }
+pub fn Ran.text(r: Ran) -> str { std.text.from_utf8_lossy(r.out) }
+
+const MAX_OUTPUT: u64 = 67_108_864
+const CONNECT_MARK: str = "pcoverlay-connect-failed"
+
+/// Quotet `s` als ein Wort für die POSIX-Shell.
+pub fn quote(s: str) -> str {
+    let inner = s.replace("'", "'\\''")
+    "'$inner'"
+}
+
+/// Ob Schreibzugriffe bei fehlenden Rechten mit sudo wiederholt werden können.
+pub fn Host.can_sudo(h: Host) -> bool {
+    match h {
+        .Local => false
+        .Remote(t) => t.sudo_password is .Some(_) && t.user != "root"
+    }
+}
+
+/// Socket-Name aus allen Zieldaten: geänderte Zugangsdaten ergeben eine neue Verbindung.
+priv fn socket_path(rt: Runtime, t: Target) -> str {
+    let id = std.enc.hex_str(std.crypto.sha256(std.json.encode(t)))
+    let short = id[0..16].clone()
+    "${rt.dir}/$short"
+}
+
+priv fn ssh_options(rt: Runtime, t: Target) -> str {
+    let sock = quote(socket_path(rt, t))
+    let known = quote("\"${rt.known_hosts}\"")
+    let user = quote(t.user)
+    let out = "-F /dev/null -T -p ${t.port} -l $user -o ControlPath=$sock -o UserKnownHostsFile=$known -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o NumberOfPasswordPrompts=1 -o ServerAliveInterval=15 -o ServerAliveCountMax=2 -o LogLevel=ERROR"
+    if t.auth == "key" {
+        out.push(" -o PreferredAuthentications=publickey -o IdentitiesOnly=yes")
+        if t.key_path is .Some(k) && !k.is_empty() {
+            let file = if k.starts_with("~/") { "\"$$HOME\"/${quote(k[2..])}" } else { quote(k) }
+            out.push(" -i $file")
+        }
+    } else {
+        out.push(" -o PreferredAuthentications=password,keyboard-interactive -o PubkeyAuthentication=no")
+    }
+    out
+}
+
+priv fn local_line(rt: Runtime, job: Job) -> str {
+    let word = quote(job.script)
+    if job.sudo && !rt.is_root { "sudo -n sh -c $word" } else { "sh -c $word" }
+}
+
+priv fn remote_line(rt: Runtime, t: Target, job: Job) -> str {
+    let opts = ssh_options(rt, t)
+    let host = quote(t.host)
+    let lock = quote("${socket_path(rt, t)}.lock")
+    let err = quote("${socket_path(rt, t)}.err")
+    // Verbindung aufbauen, falls noch keine offen ist. flock verhindert doppelte Anmeldungen,
+    // -o gibt die Sperre frei, bevor ssh in den Hintergrund geht.
+    let open = quote("ssh $opts -O check -- $host >/dev/null 2>&1 || ssh $opts -M -N -f -o ControlPersist=300 -- $host </dev/null >/dev/null 2>$err")
+    let out = "flock -o $lock sh -c $open || { echo $CONNECT_MARK >&2; cat $err >&2; exit 255; }; "
+    let needs_pw = job.sudo && t.user != "root" && t.sudo_password is .Some(_)
+    if needs_pw { out.push("printf '%s\\n' \"$$PCO_SUDO\" | ") }
+    let command = if !job.sudo || t.user == "root" {
+        "sh -c ${quote(job.script)}"
+    } else {
+        // -k erzwingt die Abfrage; der Befehl selbst bekommt /dev/null als stdin, damit er das
+        // Passwort bei NOPASSWD nicht zu lesen bekommt.
+        let inner = quote("exec </dev/null; ${job.script}")
+        if needs_pw { "sudo -k -S -p '' sh -c $inner" } else { "sudo -n sh -c $inner" }
+    }
+    out.push("ssh $opts -- $host ${quote(command)}")
+    out
+}
+
+/// Führt `job` aus. Ein nicht erreichbares SSH-Ziel ist ein `Fail` mit Status 502.
+pub fn run(rt: Runtime, lang: str, h: Host, job: Job) -> Ran needs { std.sys.Process } fails { Fail } {
+    let env = rt.env.clone()
+    let line = match h {
+        .Local => local_line(rt, job)
+        .Remote(t) => {
+            let secret = if t.auth == "key" { t.key_pass.clone() ?? "" } else { t.password.clone() ?? "" }
+            env.push("SSH_ASKPASS=${rt.dir}/askpass")
+            env.push("SSH_ASKPASS_REQUIRE=force")
+            env.push("PCO_SECRET=$secret")
+            env.push("PCO_SUDO=${t.sudo_password.clone() ?? ""}")
+            remote_line(rt, t, job)
+        }
+    }
+    let input = if job.stdin.is_empty() { "/dev/null" } else { quote(job.stdin) }
+    // Klammern: die Umleitungen gelten für die ganze Zeile. Eine Pipe für das sudo-Passwort geht vor.
+    let full = "{ $line\n} <$input"
+    if !job.stdout.is_empty() { full.push(" >${quote(job.stdout)}") }
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, full)
+    cmd.env = .Some(move env)
+    cmd.timeout_ns = job.timeout_s * 1_000_000_000
+    let late = tr1(lang, "err.timeout", "s", "${job.timeout_s}")
+    let got = std.sys.run_bytes(cmd, MAX_OUTPUT) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.TimedOut { return Ran { code: -1, out: [], err: late, timed_out: true } }
+            fail Fail { status: 500, msg: tr1(lang, "ui.error", "err", "$kind") }
+        }
+    }
+    if got.timed_out { return Ran { code: -1, out: [], err: late, timed_out: true } }
+    let code: i64 = match got.status {
+        .Code { code } => code.to_i64()
+        _ => -1
+    }
+    let err = std.text.from_utf8_lossy(got.stderr)
+    if code == 255 && err.starts_with(CONNECT_MARK) {
+        let why = err[CONNECT_MARK.len()..].trim()
+        fail Fail { status: 502, msg: tr1(lang, "ok.conn_failed", "err", why) }
+    }
+    Ran { code, out: got.stdout.clone(), err }
+}
+
+/// Wie `run`, wiederholt den Befehl bei einem Fehler mit sudo, wenn das Ziel es kann.
+pub fn run_or_sudo(rt: Runtime, lang: str, h: Host, job: Job) -> Ran needs { std.sys.Process } fails { Fail } {
+    let r = run(rt, lang, h, job)?
+    if r.ok() || r.timed_out || job.sudo || !h.can_sudo() { return move r }
+    run(rt, lang, h, Job { script: job.script.clone(), sudo: true, stdout: job.stdout.clone(), timeout_s: job.timeout_s })?
+}
+
+/// Beendet die offene Verbindung zu `t`.
+pub fn disconnect(rt: Runtime, t: Target) needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "ssh ${ssh_options(rt, t)} -O exit -- ${quote(t.host)} </dev/null >/dev/null 2>&1")
+    cmd.timeout_ns = 5_000_000_000
+    let _ = try std.sys.run_bytes(cmd, 1024)
+}
+
+test "Shell-Quoting hält Sonderzeichen zusammen" {
+    assert quote("a b") == "'a b'"
+    assert quote("it's $$(x)") == "'it'\\''s $$(x)'"
+}
