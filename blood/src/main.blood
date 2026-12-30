@@ -1,0 +1,288 @@
+/// Programmstart: Argumente, Ersteinrichtung, Laufzeitverzeichnis und Server.
+namespace pcoverlay
+
+const LINE: str = "=============================================================="
+const WORKERS: u64 = 12
+
+/// Führt ein kurzes lokales Skript aus und liefert dessen Ausgabe.
+priv fn sh(script: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    cmd.timeout_ns = 10_000_000_000
+    let got = (try std.sys.run_bytes(cmd, 1_048_576)).ok() ?? return ""
+    std.text.from_utf8_lossy(got.stdout).trim().clone()
+}
+
+/// Adresse, mit der dieser Rechner im LAN erreichbar ist.
+pub fn lan_ip() -> str needs { std.sys.Process } {
+    let ip = sh("ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \\([0-9.]*\\).*/\\1/p'")
+    if ip.is_empty() { "127.0.0.1" } else { ip }
+}
+
+pub fn addresses() -> Vec<Address> needs { std.sys.Process } {
+    let list = [Address { iface: "*", ip: "0.0.0.0", family: "IPv4" }].to_vec()
+    for line in sh("ip -o addr show 2>/dev/null").lines() {
+        let f = words(line)
+        if f.len() < 4 || (f[2] != "inet" && f[2] != "inet6") { continue }
+        let ip = f[3].split("/")[0].clone()
+        if ip.starts_with("fe80") { continue }
+        list.push(Address { iface: f[1].clone(), ip, family: if f[2] == "inet" { "IPv4" } else { "IPv6" } })
+    }
+    list
+}
+
+priv fn socket_addr(ip: str, port: u64) -> std.sys.SocketAddr fails { std.Malformed } {
+    match std.sys.IpAddr.parse_bytes(ip)? {
+        .V4(a) => .V4 { ip: a, port: port.to_u16() }
+        .V6(a) => .V6 { ip: a, port: port.to_u16() }
+    }
+}
+
+pub fn port_free(ip: str, port: u64) -> bool needs { std.sys.Net } {
+    (try {
+        let fd = std.sys.Net.listen(socket_addr(ip, port)?, std.sys.ListenOptions {})?
+        std.sys.Net.close(move fd)?
+        true
+    } catch { _ => false })
+}
+
+priv fn random_port() -> u64 needs { std.sys.Random } {
+    loop {
+        let b = std.sys.Random.bytes(2) ?? [0, 0]
+        let p = 40_000 + (b[0].to_u64() * 256 + b[1].to_u64()) % 20_000
+        if port_allowed(p) { return p }
+    }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? () }
+
+/// Liest eine Zeile; `.None` am Ende der Eingabe.
+priv fn ask(prompt: str) -> Option<str> needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(prompt) ?? ()
+    let line = std.bytes.Bytes.new()
+    loop {
+        let before = line.len()
+        let n = std.sys.Stdio.read_in_max(mut line, 1) ?? 0
+        if n == 0 { return if before == 0 { .None } else { .Some(std.text.from_utf8_lossy(line)) } }
+        if line.view_of()[before] == '\n' {
+            line.truncate(before)
+            return .Some(std.text.from_utf8_lossy(line).replace("\r", ""))
+        }
+    }
+}
+
+priv fn ask_hidden(prompt: str) -> Option<str> needs { std.sys.Stdio, std.sys.Process } {
+    let _ = sh("stty -echo </dev/tty 2>/dev/null")
+    let got = ask(prompt)
+    let _ = sh("stty echo </dev/tty 2>/dev/null")
+    say("")
+    got
+}
+
+/// Fragt Bind-IP, Port und Login ab. `.None`, wenn die Eingabe vorzeitig endet.
+priv fn first_setup(lang: str, path: str) -> Option<Config> needs { std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let cfg = Config { language: lang.clone() }
+    say("\n$LINE\n  ${tr(lang, "setup.title")}\n$LINE\n\n  ${tr(lang, "setup.config_path")} $path\n")
+    say(tr(lang, "setup.available_ips"))
+    let lan = lan_ip()
+    for a in addresses() {
+        let mark = if a.ip == lan { "  ${tr(lang, "setup.recommended")}" } else { "" }
+        say("  - ${a.ip}  ${a.iface} ${a.family}$mark")
+    }
+    let ip = (ask("\n${tr(lang, "setup.bind_ip")} [0.0.0.0]: ")?).trim().clone()
+    if !ip.is_empty() {
+        if ip_bytes(ip) is .Some(_) { cfg.bind_ip = ip } else { say("  ! ${tr1(lang, "setup.invalid_ip", "ip", ip)}") }
+    }
+    let suggested = random_port()
+    loop {
+        let raw = (ask("${tr(lang, "setup.port")} [$suggested]: ")?).trim().clone()
+        cfg.port = if raw.is_empty() { suggested } else { std.num.parse_u64(raw) ?? 0 }
+        if cfg.port == 0 { say("  ! ${tr(lang, "setup.not_a_number")}") }
+        else if cfg.port < 1024 || cfg.port > 65535 { say("  ! ${tr(lang, "setup.invalid_port")}") }
+        else if port_reserved(cfg.port) { say("  ! ${tr1(lang, "setup.reserved_port", "port", "${cfg.port}")}") }
+        else if !port_free(cfg.bind_ip, cfg.port) {
+            say("  ! ${tr1(lang, "setup.port_busy", "port", "${cfg.port}").replace("{host}", cfg.bind_ip)}")
+        } else { break }
+    }
+    let user = (ask("${tr(lang, "setup.username")} [admin]: ")?).trim().clone()
+    if !user.is_empty() { cfg.username = user }
+    loop {
+        let one = ask_hidden("${tr(lang, "setup.password")}: ")?
+        if one.is_empty() {
+            say("  ! ${tr(lang, "setup.password_empty")}")
+            continue
+        }
+        let two = ask_hidden("${tr(lang, "setup.password_repeat")}: ")?
+        if one != two {
+            say("  ! ${tr(lang, "setup.password_mismatch")}")
+            continue
+        }
+        cfg.password_hash = (try hash_password(one)).ok()
+        break
+    }
+    .Some(cfg)
+}
+
+priv fn banner(cfg: Config) needs { std.sys.Stdio, std.sys.Process } {
+    let l = cfg.language.clone()
+    say("\n$LINE\n  ${tr1(l, "banner.running", "app", "PC Overlay")} (Blood)\n$LINE")
+    say("  ${tr(l, "banner.bind")} ${cfg.bind_ip}:${cfg.port}")
+    say("  ${tr(l, "banner.network")} ${own_url(cfg, cfg.bind_ip, cfg.port)}")
+    say("  ${tr(l, "banner.user")} ${cfg.username}")
+    say("  ${tr(l, "banner.ssh_targets")} ${cfg.ssh_targets.len()}\n")
+    say("  ${tr(l, "banner.lan_only")}\n  ${tr(l, "banner.quit")}\n$LINE\n")
+}
+
+/// Legt das private Laufzeitverzeichnis mit dem Askpass-Skript an.
+priv fn open_runtime(config_path: str) -> Option<Runtime> needs { std.sys.Process, std.sys.Env } {
+    let dir = sh("d=$$(mktemp -d /tmp/pcoverlay.XXXXXX) && printf '#!/bin/sh\\nprintf \"%%s\\\\n\" \"$$PCO_SECRET\"\\n' > \"$$d/askpass\" && chmod 700 \"$$d/askpass\" && echo \"$$d\"")
+    if dir.is_empty() { return .None }
+    let env: Vec<str> = []
+    for e in std.sys.Env.vars_bytes() {
+        let name = std.text.from_utf8_lossy(e.key)
+        if name.is_empty() || name.starts_with("SSH_ASKPASS") || name.starts_with("PCO_") { continue }
+        env.push("$name=${std.text.from_utf8_lossy(e.value)}")
+    }
+    if std.sys.Env.var("DISPLAY") is .None { env.push("DISPLAY=:0") } // ältere ssh-Versionen brauchen es für Askpass
+    .Some(Runtime { dir, known_hosts: join(parent_of(config_path), "known_hosts"), env, is_root: sh("id -u") == "0" })
+}
+
+/// Trennt offene SSH-Verbindungen und räumt das Laufzeitverzeichnis auf.
+priv fn close_runtime(rt: Runtime) needs { std.sys.Process } {
+    let d = quote(rt.dir)
+    let _ = sh("for s in $d/*; do [ -S \"$$s\" ] && ssh -F /dev/null -o ControlPath=\"$$s\" -O exit x 2>/dev/null; done; rm -rf -- $d")
+}
+
+struct Args { config: str, lang: Option<str> = .None, reset: bool = false }
+
+priv fn parse_args(args: Vec<str>, cwd: str) -> Option<Args> {
+    let out = Args { config: "config.json" }
+    let i: u64 = 0
+    while i < args.len() {
+        let next = args.get_cloned(i + 1)
+        match args[i] {
+            "--reset" => out.reset = true
+            "--config" => {
+                out.config = next.clone() ?? return .None
+                i += 1
+            }
+            "--lang" => {
+                let l = next.clone() ?? return .None
+                if !lang_known(l) { return .None }
+                out.lang = .Some(l)
+                i += 1
+            }
+            _ => return .None
+        }
+        i += 1
+    }
+    if !out.config.starts_with("/") { out.config = "$cwd/${out.config}" }
+    out.config = clean_path(out.config)
+    .Some(out)
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = parse_args(std.os.args(), sh("pwd")) ?? {
+        std.sys.Stdio.eprintln("pcoverlay [--config FILE] [--lang de|en|ru|ja|ko|zh] [--reset]")
+        return 2
+    }
+    if args.reset { std.sys.Fs.remove(args.config) ?? () }
+    let lang = args.lang.clone() ?? std.sys.Env.var("PC_OVERLAY_LANG") ?? "en"
+    if !lang_known(lang) { lang = "en" }
+
+    let cfg = if std.sys.Fs.exists(args.config) ?? false {
+        // Eine unlesbare Datei nie überschreiben: sie enthält Login und SSH-Ziele
+        let c = try { parse_config(std.sys.Fs.read_text(args.config)?)? } catch {
+            std.json.Bad => {
+                std.sys.Stdio.eprintln("${tr(lang, "banner.config_unreadable")} ${args.config}")
+                return 1
+            }
+            std.sys.IoError | std.Malformed => {
+                std.sys.Stdio.eprintln("${tr(lang, "banner.config_unreadable")} ${args.config}")
+                return 1
+            }
+        }
+        if args.lang is .Some(l) { c.language = l.clone() }
+        c
+    } else {
+        first_setup(lang, args.config) ?? return 1
+    }
+    if !port_allowed(cfg.port) { cfg.port = random_port() }
+    try { save_config(args.config, cfg)? } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("$path: $kind")
+            return 1
+        }
+    }
+    let rt = open_runtime(args.config) ?? {
+        std.sys.Stdio.eprintln("mktemp /tmp")
+        return 1
+    }
+    defer close_runtime(rt)
+    banner(cfg)
+    try { provide { PeerSys, std.tasks.PoolTasks } { serve(cfg, args.config, rt)? } } catch {
+        std.sys.IoError => {
+            let where_ = tr1(cfg.language, "banner.bind_error", "ip", cfg.bind_ip).replace("{port}", "${cfg.port}")
+            std.sys.Stdio.eprintln(where_)
+            return 1
+        }
+        _ => {
+            std.sys.Stdio.eprintln("internal error")
+            return 1
+        }
+    }
+    say(tr(cfg.language, "banner.stopped"))
+    0
+}
+
+/// Bedient Anfragen bis STRG+C oder SIGTERM.
+priv fn serve(cfg: Config, path: str, rt: Runtime) needs { std.sys.Host, std.sys.Net, std.tasks.Tasks, PeerSys } fails {
+    std.sys.IoError, std.Malformed, http.WorkerLimitExceeded
+} {
+    let addr = socket_addr(cfg.bind_ip, cfg.port)?
+    let options = http.ServerConfig {
+        // read_progress_ms begrenzt Pausen, idle_ms die ganze Anfrage (große Uploads)
+        config: http.Config { max_body: MAX_BODY, max_head: 32_768, max_headers: 64, idle_ms: 3_600_000, read_progress_ms: 60_000 },
+        max_conns: 256,
+        tick_ms: .Some(20), // weckt Downloads, die auf das nächste Stück warten
+        drain_ms: 1000,
+    }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    provide { State.Live(cfg.clone(), path.clone(), rt.clone()) } {
+        let wanted = std.num.min(WORKERS, http.WorkerPool.max_workers())
+        let pool = http.WorkerPool.new(http.WorkerConfig {
+            workers: wanted, max_response_bytes: 134_217_728, offload: http.OffloadOptions { max_in_flight: 64 },
+        })?
+        defer pool.release()
+        provide { Worker, http.SseHub.None } {
+            scope {
+                let workers = fork { pool.run() }
+                let served = try {
+                    provide { http.WorkerLane.FromPool(pool), Web, LanOnly, http.Ticker.None, http.PipeLane.None } {
+                        listen_and_run(addr, cfg.port, options, signals)?
+                    }
+                }
+                // Erst schließen, dann warten: sonst liefen die Worker ewig weiter
+                pool.close()
+                workers.join_ok()
+                if served is .Err(e) { fail e.clone() }
+            }
+        }
+    }
+}
+
+priv fn listen_and_run(addr: std.sys.SocketAddr, port: u64, move options: http.ServerConfig, signals: std.sys.SignalWatcher) needs {
+    http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals
+} fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    let (server, handle) = http.BoundServer.from_listener(move listener, .Tcp { addr: 0, port: port.to_u16() }, move options)
+    defer handle.release()
+    server.run_on_signals(signals) catch {
+        // Die Routen stehen fest im Programm, ein Konflikt wäre ein Programmierfehler
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path)
+        _ => fail std.sys.io(.Invalid, "routes")
+    }
+}

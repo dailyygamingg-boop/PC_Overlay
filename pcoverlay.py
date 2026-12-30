@@ -1,6 +1,3 @@
-#Just download this file,and erase this line before you want to start this Webinterface script
-
-
 #!/usr/bin/env python3
 """
 PC Overlay - Web-Oberfläche zum Managen eines Servers.
@@ -28,14 +25,16 @@ Dateien:
   .gitignore    sollte config.json ausschließen
 
 Abhängigkeiten:
-  pip install fastapi uvicorn paramiko psutil
+  pip install fastapi uvicorn paramiko psutil python-multipart
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import copy
+import getpass
 import hashlib
-import io
 import ipaddress
 import json
 import os
@@ -43,22 +42,25 @@ import platform
 import secrets
 import shlex
 import shutil
+import signal
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
 import zipfile
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote, urlsplit
 
 import paramiko
 import psutil
 import uvicorn
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
-from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 
 # =============================================================
 # KONSTANTEN
@@ -81,6 +83,8 @@ FORBIDDEN_PORTS = {
     50070, 61616,
 }
 PORT_RANDOM_MIN, PORT_RANDOM_MAX = 40000, 60000
+EDIT_MAX_BYTES = 2_000_000
+SPOOL_MAX_BYTES = 16 * 1024 ** 2  # darüber landen Downloads in einer Temp-Datei
 
 
 # =============================================================
@@ -136,6 +140,8 @@ LOCALES: dict[str, dict[str, str]] = {
         "err.no_access": "Kein Zugriff",
         "err.no_file": "Keine Datei",
         "err.file_too_big": "Datei zu groß zum Bearbeiten im Browser",
+        "err.not_text": "Keine UTF-8-Textdatei, Bearbeiten würde sie beschädigen",
+        "err.cross_site": "Anfrage von fremder Webseite blockiert",
         "err.path_missing": "Pfad fehlt",
         "err.no_write": "Keine Schreibrechte",
         "err.no_write_dir": "Keine Schreibrechte im Zielordner.",
@@ -420,6 +426,8 @@ LOCALES: dict[str, dict[str, str]] = {
         "err.no_access": "No access",
         "err.no_file": "Not a file",
         "err.file_too_big": "File too large to edit in the browser",
+        "err.not_text": "Not a UTF-8 text file; editing would corrupt it",
+        "err.cross_site": "Cross-site request blocked",
         "err.path_missing": "Path missing",
         "err.no_write": "No write permission",
         "err.no_write_dir": "No write permission in target folder.",
@@ -694,6 +702,8 @@ LOCALES: dict[str, dict[str, str]] = {
         "err.no_access": "Нет доступа",
         "err.no_file": "Не файл",
         "err.file_too_big": "Файл слишком большой для редактирования в браузере",
+        "err.not_text": "Это не текстовый файл UTF-8, редактирование повредит его",
+        "err.cross_site": "Межсайтовый запрос заблокирован",
         "err.path_missing": "Путь отсутствует",
         "err.no_write": "Нет прав на запись",
         "err.no_write_dir": "Нет прав на запись в целевую папку.",
@@ -968,6 +978,8 @@ LOCALES: dict[str, dict[str, str]] = {
         "err.no_access": "アクセス不可",
         "err.no_file": "ファイルではありません",
         "err.file_too_big": "ブラウザで編集するにはファイルが大きすぎます",
+        "err.not_text": "UTF-8 テキストファイルではないため、編集すると破損します",
+        "err.cross_site": "クロスサイトリクエストをブロックしました",
         "err.path_missing": "パスがありません",
         "err.no_write": "書き込み権限がありません",
         "err.no_write_dir": "対象フォルダに書き込み権限がありません。",
@@ -1242,6 +1254,8 @@ LOCALES: dict[str, dict[str, str]] = {
         "err.no_access": "접근 권한 없음",
         "err.no_file": "파일이 아닙니다",
         "err.file_too_big": "브라우저에서 편집하기에는 파일이 너무 큽니다",
+        "err.not_text": "UTF-8 텍스트 파일이 아니므로 편집하면 손상됩니다",
+        "err.cross_site": "교차 사이트 요청이 차단되었습니다",
         "err.path_missing": "경로가 없습니다",
         "err.no_write": "쓰기 권한이 없습니다",
         "err.no_write_dir": "대상 폴더에 쓰기 권한이 없습니다.",
@@ -1516,6 +1530,8 @@ LOCALES: dict[str, dict[str, str]] = {
         "err.no_access": "无访问权限",
         "err.no_file": "不是文件",
         "err.file_too_big": "文件太大，无法在浏览器中编辑",
+        "err.not_text": "不是 UTF-8 文本文件，编辑会损坏它",
+        "err.cross_site": "已阻止跨站请求",
         "err.path_missing": "缺少路径",
         "err.no_write": "无写入权限",
         "err.no_write_dir": "目标文件夹无写入权限。",
@@ -1816,7 +1832,8 @@ def list_all_ips() -> list[dict]:
 
 
 def port_is_free_on(host: str, port: int) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as s:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             s.bind((host, port))
@@ -1873,9 +1890,9 @@ DEFAULT_CONFIG = {
 def load_config(path: Path) -> dict:
     if path.exists():
         try:
-            data = json.loads(path.read_text())
+            data = json.loads(path.read_text(encoding="utf-8"))
             for k, v in DEFAULT_CONFIG.items():
-                data.setdefault(k, v)
+                data.setdefault(k, copy.deepcopy(v))
             data.pop("mode", None)
             if data.get("language") not in SUPPORTED_LANGS:
                 data["language"] = DEFAULT_LANG
@@ -1886,8 +1903,11 @@ def load_config(path: Path) -> dict:
                 del data["password"]
             return data
         except Exception as e:
-            print(f"{t('banner.config_unreadable')} {e}")
-    cfg = dict(DEFAULT_CONFIG)
+            # Nicht mit Defaults weitermachen: main() würde die Datei samt
+            # Login und SSH-Zielen überschreiben.
+            print(f"{t('banner.config_unreadable')} {path}: {e}")
+            sys.exit(1)
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
     cfg["port"] = random_exotic_port()
     return cfg
 
@@ -1896,11 +1916,15 @@ def save_config(path: Path, cfg: dict) -> None:
     cfg.pop("mode", None)
     cfg.pop("password", None)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False))
+    # Atomar ersetzen; mkstemp legt die Datei direkt mit 0600 an.
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".pcoverlay-config-")
     try:
-        path.chmod(0o600)
-    except Exception:
-        pass
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
 
 
 # =============================================================
@@ -1922,9 +1946,13 @@ class SSHConnection:
         self.sudo_password = sudo_password
         self.client: paramiko.SSHClient | None = None
         self.sftp: paramiko.SFTPClient | None = None
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
 
     def connect(self, timeout: int = 10) -> None:
+        with self.lock:
+            self._connect(timeout)
+
+    def _connect(self, timeout: int) -> None:
         if self.client:
             try:
                 t_ = self.client.get_transport()
@@ -1932,17 +1960,22 @@ class SSHConnection:
                     return
             except Exception:
                 pass
+            self.close()
         cli = paramiko.SSHClient()
         cli.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         kwargs = dict(hostname=self.host, port=self.port, username=self.user,
                       timeout=timeout, banner_timeout=timeout, auth_timeout=timeout)
         if self.key_path:
-            kwargs["key_filename"] = self.key_path
+            kwargs["key_filename"] = os.path.expanduser(self.key_path)
             if self.key_pass:
                 kwargs["passphrase"] = self.key_pass
         if self.password:
             kwargs["password"] = self.password
-        cli.connect(**kwargs)
+        try:
+            cli.connect(**kwargs)
+        except BaseException:
+            cli.close()
+            raise
         self.client = cli
         try:
             self.sftp = cli.open_sftp()
@@ -1950,11 +1983,12 @@ class SSHConnection:
             self.sftp = None
 
     def ensure_sftp(self) -> paramiko.SFTPClient:
-        self.connect()
-        if self.sftp is None:
-            assert self.client is not None
-            self.sftp = self.client.open_sftp()
-        return self.sftp
+        with self.lock:
+            self.connect()
+            if self.sftp is None:
+                assert self.client is not None
+                self.sftp = self.client.open_sftp()
+            return self.sftp
 
     def close(self) -> None:
         try:
@@ -1969,61 +2003,111 @@ class SSHConnection:
         self.client = None
 
     def _wrap_sudo(self, cmd: str) -> str:
-        if not self.sudo_password:
+        if self.user == "root":
             return cmd
-        pw = self.sudo_password.replace("'", "'\\''")
-        inner = cmd.replace("'", "'\\''")
-        return f"printf '%s\\n' '{pw}' | sudo -S -p '' bash -c '{inner}'"
+        # Das Passwort geht über stdin, damit es nicht in der Prozessliste steht.
+        # -k erzwingt die Abfrage; der Befehl selbst bekommt /dev/null als stdin,
+        # damit er das Passwort bei NOPASSWD nicht zu lesen bekommt.
+        flags = "-k -S -p ''" if self.sudo_password else "-n"
+        return f"sudo {flags} bash -c {shlex.quote('exec </dev/null; ' + cmd)}"
 
-    def run(self, cmd, timeout: int = 30, sudo: bool = False) -> dict:
+    def run(self, cmd, timeout: int = 30, sudo: bool = False, raw: bool = False) -> dict:
+        """Führt cmd aus. Mit raw=True ist stdout bytes statt str."""
+        if isinstance(cmd, list):
+            cmd = " ".join(shlex.quote(str(c)) for c in cmd)
+        if sudo:
+            cmd = self._wrap_sudo(cmd)
         with self.lock:
             self.connect()
             assert self.client is not None
-            if isinstance(cmd, list):
-                cmd = " ".join(shlex.quote(str(c)) for c in cmd)
-            if sudo and self.sudo_password:
-                cmd = self._wrap_sudo(cmd)
-            stdin, stdout, stderr = self.client.exec_command(cmd, timeout=timeout)
-            try:
-                out = stdout.read().decode("utf-8", errors="replace")
-                err = stderr.read().decode("utf-8", errors="replace")
-                rc = stdout.channel.recv_exit_status()
-            except socket.timeout:
-                return {"returncode": -1, "stdout": "",
-                        "stderr": t("err.timeout", s=timeout)}
-            return {"returncode": rc, "stdout": out, "stderr": err}
+            transport = self.client.get_transport()
+        # Jeder Befehl hat einen eigenen Channel, daher ab hier ohne Lock.
+        chan = transport.open_session(timeout=timeout)
+        out, err = bytearray(), bytearray()
+        deadline = time.monotonic() + timeout
+        try:
+            chan.exec_command(cmd)
+            if sudo and self.sudo_password and self.user != "root":
+                try:
+                    chan.sendall(self.sudo_password.encode("utf-8") + b"\n")
+                except OSError:
+                    pass  # Befehl war schon fertig
+            chan.shutdown_write()
+            # stdout und stderr abwechselnd leeren, sonst blockiert ein voller Puffer
+            done_since = None
+            while True:
+                # Vor dem Leeren abfragen, damit am Ende nichts verloren geht
+                ended = chan.eof_received or chan.closed
+                idle = True
+                while chan.recv_ready():
+                    out += chan.recv(65536)
+                    idle = False
+                while chan.recv_stderr_ready():
+                    err += chan.recv_stderr(65536)
+                    idle = False
+                if idle and ended:
+                    break
+                if chan.exit_status_ready():
+                    # Hintergrundprozesse können stdout offen halten: kurz nachlesen
+                    done_since = done_since or time.monotonic()
+                    if idle and time.monotonic() - done_since > 1:
+                        break
+                if time.monotonic() > deadline:
+                    return {"returncode": -1, "stdout": b"" if raw else "",
+                            "stderr": t("err.timeout", s=timeout)}
+                if idle:
+                    time.sleep(0.01)
+            while not chan.exit_status_ready():
+                if time.monotonic() > deadline:
+                    return {"returncode": -1, "stdout": b"" if raw else "",
+                            "stderr": t("err.timeout", s=timeout)}
+                time.sleep(0.01)
+            rc = chan.recv_exit_status()
+        finally:
+            chan.close()
+        return {"returncode": rc,
+                "stdout": bytes(out) if raw else out.decode("utf-8", errors="replace"),
+                "stderr": err.decode("utf-8", errors="replace")}
 
 
 class SSHManager:
     def __init__(self, targets: list[dict]):
         self._targets = targets
-        self._conns: dict[str, SSHConnection] = {}
+        # name -> (Zieldaten beim Verbinden, Verbindung)
+        self._conns: dict[str, tuple[dict, SSHConnection]] = {}
+        self._lock = threading.Lock()
 
     def update_targets(self, targets: list[dict]) -> None:
-        self._targets = targets
-        names = {t_["name"] for t_ in targets}
-        for n in list(self._conns.keys()):
-            if n not in names:
-                self._conns[n].close()
-                del self._conns[n]
+        """Übernimmt neue Ziele und verwirft Verbindungen mit veralteten Daten."""
+        with self._lock:
+            self._targets = targets
+            current = {t_["name"]: t_ for t_ in targets}
+            stale = [n for n, (cfg, _) in self._conns.items() if current.get(n) != cfg]
+            old = [self._conns.pop(n)[1] for n in stale]
+        for c in old:
+            c.close()
 
     def get(self, name: str) -> SSHConnection:
-        for t_ in self._targets:
-            if t_["name"] == name:
-                if name not in self._conns:
-                    self._conns[name] = SSHConnection(
+        with self._lock:
+            if name in self._conns:
+                return self._conns[name][1]
+            for t_ in self._targets:
+                if t_["name"] == name:
+                    use_key = t_.get("auth") == "key"
+                    conn = SSHConnection(
                         name=t_["name"], host=t_["host"], port=int(t_.get("port", 22)),
                         user=t_["user"],
-                        password=t_.get("password"),
-                        key_path=t_.get("key_path"),
-                        key_pass=t_.get("key_pass"),
+                        password=None if use_key else t_.get("password"),
+                        key_path=t_.get("key_path") if use_key else None,
+                        key_pass=t_.get("key_pass") if use_key else None,
                         sudo_password=t_.get("sudo_password"),
                     )
-                return self._conns[name]
+                    self._conns[name] = (dict(t_), conn)
+                    return conn
         raise HTTPException(404, t("err.no_ssh_target", name=name))
 
     def close_all(self) -> None:
-        for c in self._conns.values():
+        for _, c in self._conns.values():
             c.close()
         self._conns.clear()
 
@@ -2077,18 +2161,18 @@ def interactive_setup(config_path: Path) -> tuple[dict, Path]:
 
     username = input(f"{t('setup.username')} [admin]: ").strip() or "admin"
     while True:
-        pw1 = input(f"{t('setup.password')}: ").strip()
+        pw1 = getpass.getpass(f"{t('setup.password')}: ")
         if not pw1:
             print(f"  ! {t('setup.password_empty')}")
             continue
-        pw2 = input(f"{t('setup.password_repeat')}: ").strip()
+        pw2 = getpass.getpass(f"{t('setup.password_repeat')}: ")
         if pw1 != pw2:
             print(f"  ! {t('setup.password_mismatch')}")
             continue
         break
 
     cfg = {
-        **DEFAULT_CONFIG,
+        **copy.deepcopy(DEFAULT_CONFIG),
         "bind_ip": bind_ip,
         "port": port,
         "username": username,
@@ -2115,45 +2199,112 @@ def interactive_setup(config_path: Path) -> tuple[dict, Path]:
 # =============================================================
 def local_run_cmd(cmd, timeout: int = 30) -> dict:
     try:
-        if isinstance(cmd, str):
-            r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
-        else:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        return {"returncode": r.returncode, "stdout": r.stdout, "stderr": r.stderr}
-    except subprocess.TimeoutExpired:
-        return {"returncode": -1, "stdout": "", "stderr": t("err.timeout", s=timeout)}
-    except FileNotFoundError as e:
+        p = subprocess.Popen(cmd, shell=isinstance(cmd, str), stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             encoding="utf-8", errors="replace", start_new_session=True)
+    except OSError as e:
         return {"returncode": -1, "stdout": "", "stderr": str(e)}
+    try:
+        out, err = p.communicate(timeout=timeout)
+        return {"returncode": p.returncode, "stdout": out, "stderr": err}
+    except subprocess.TimeoutExpired:
+        # Ganze Prozessgruppe beenden, sonst halten Kindprozesse die Pipes offen
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            p.kill()
+        p.communicate()
+        return {"returncode": -1, "stdout": "", "stderr": t("err.timeout", s=timeout)}
 
 
 def valid_unit(name: str) -> bool:
-    if not name or len(name) > 200:
+    if not name or len(name) > 256 or name.startswith("-"):
         return False
-    ok = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@._-")
+    ok = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@._-:\\")
     return all(c in ok for c in name)
+
+
+def shell_allowed(cmd: str, whitelist: list[str] | None) -> bool:
+    """Prüft cmd gegen die Präfix-Whitelist (None = alles erlaubt)."""
+    if whitelist is None:
+        return True
+    # Verkettung/Umleitung würde beliebige weitere Befehle erlauben
+    if any(c in cmd for c in ";&|`$<>()\n\r"):
+        return False
+    return any(p.strip() and (cmd == p.strip() or cmd.startswith(p.strip() + " "))
+               for p in whitelist)
+
+
+def local_path(path: str) -> Path:
+    """Absoluter Pfad, ohne Symlinks aufzulösen (Löschen/Umbenennen trifft den Link)."""
+    return Path(os.path.abspath(os.path.expanduser(path)))
+
+
+def attachment(fname: str) -> dict[str, str]:
+    return {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(fname, safe='')}"}
+
+
+def stream_file(f):
+    with f:
+        while chunk := f.read(1024 * 1024):
+            yield chunk
+
+
+def remote_write_cmd(tmp_path: str, dest: str) -> str:
+    """Kopiert den Inhalt, statt per mv zu ersetzen: Besitzer, Rechte und Symlinks
+    einer vorhandenen Datei bleiben so erhalten."""
+    q_tmp, q_dest = shlex.quote(tmp_path), shlex.quote(dest)
+    script = (f"if [ -e {q_dest} ]; then cat {q_tmp} > {q_dest} && rm -f {q_tmp}; "
+              f"else mv -f -- {q_tmp} {q_dest} && chmod 0644 -- {q_dest}; fi")
+    return f"sh -c {shlex.quote(script)}"
 
 
 # =============================================================
 # APP
 # =============================================================
 def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
-    security = HTTPBasic()
     ssh = SSHManager(CONFIG.get("ssh_targets", []))
 
     def lang() -> str:
         return CONFIG.get("language") or DEFAULT_LANG
 
-    def check_auth(creds: HTTPBasicCredentials = Depends(security)) -> str:
-        ok_user = secrets.compare_digest(creds.username, CONFIG["username"])
-        stored = CONFIG.get("password_hash") or ""
-        ok_pass = verify_password(creds.password, stored)
+    def check_auth(request: Request) -> str:
+        # Eigenes Parsen statt HTTPBasic: das akzeptiert nur ASCII, Umlaute
+        # im Passwort würden den Login unmöglich machen.
+        scheme, _, param = request.headers.get("authorization", "").partition(" ")
+        user = password = ""
+        if scheme.lower() == "basic":
+            try:
+                raw = base64.b64decode(param)
+                try:
+                    decoded = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    decoded = raw.decode("latin-1")
+                user, _, password = decoded.partition(":")
+            except ValueError:
+                pass
+        ok_user = secrets.compare_digest(user.encode("utf-8"),
+                                         CONFIG["username"].encode("utf-8"))
+        ok_pass = verify_password(password, CONFIG.get("password_hash") or "")
         if not (ok_user and ok_pass):
             raise HTTPException(
                 status_code=401,
                 detail=t("err.auth", lang=lang()),
-                headers={"WWW-Authenticate": "Basic"},
+                headers={"WWW-Authenticate": 'Basic realm="PC Overlay", charset="UTF-8"'},
             )
-        return creds.username
+        return user
+
+    def is_cross_site(request: Request) -> bool:
+        """Browser schicken Basic-Auth auch bei Anfragen fremder Seiten mit (CSRF)."""
+        if request.method in ("GET", "HEAD", "OPTIONS"):
+            return False
+        site = request.headers.get("sec-fetch-site")
+        if site:
+            return site not in ("same-origin", "none")
+        origin = request.headers.get("origin")
+        if origin is None:
+            return False  # kein Browser (z. B. curl)
+        return urlsplit(origin).netloc.lower() != request.headers.get("host", "").lower()
 
     allowed_nets = [ipaddress.ip_network(n) for n in CONFIG["allowed_networks"]]
 
@@ -2174,7 +2325,19 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
                 status_code=403,
                 content={"detail": t("err.network", lang=lang(), ip=client_ip)},
             )
+        if is_cross_site(request):
+            return JSONResponse(status_code=403,
+                                content={"detail": t("err.cross_site", lang=lang())})
         return await call_next(request)
+
+    @app.exception_handler(paramiko.SSHException)
+    @app.exception_handler(OSError)
+    @app.exception_handler(EOFError)
+    async def connection_error(request: Request, exc: Exception):
+        # z. B. SSH-Host nicht erreichbar: verständliche Meldung statt nacktem 500
+        return JSONResponse(status_code=502,
+                            content={"detail": t("ok.conn_failed", lang=lang(),
+                                                 err=str(exc) or type(exc).__name__)})
 
     def runner_for(overlay: str):
         if overlay == "local":
@@ -2306,6 +2469,7 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
 
         conn = ssh.get(overlay)
         script = (
+            "export LC_ALL=C;"  # sonst heißt es bei free z. B. "Speicher:"
             "echo HOSTNAME=$(hostname);"
             "echo UNAME=$(uname -s -r);"
             "echo UPTIME=$(awk '{print int($1)}' /proc/uptime);"
@@ -2314,10 +2478,11 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
             "free -b | awk '/Mem:/ {print \"MEM=\"$2\" \"$3}';"
             "df -B1 -x tmpfs -x devtmpfs -x squashfs -x overlay "
             "--output=source,fstype,size,used,avail,pcent,target 2>/dev/null "
-            "| awk 'NR>1 {print \"DISK=\"$1\"|\"$2\"|\"$3\"|\"$4\"|\"$5\"|\"$6\"|\"$7}';"
-            "awk '/cpu / {idle=$5; total=$2+$3+$4+$5+$6+$7+$8; print \"CPU=\"(total-idle)\"/\"total}' /proc/stat"
+            "| awk 'NR>1 {m=$7; for(i=8;i<=NF;i++) m=m\" \"$i; "
+            "print \"DISK=\"$1\"|\"$2\"|\"$3\"|\"$4\"|\"$5\"|\"$6\"|\"m}';"
+            "echo CPU1=$(head -n1 /proc/stat); sleep 0.3; echo CPU2=$(head -n1 /proc/stat)"
         )
-        r = conn.run(script, timeout=12)
+        r = conn.run(f"sh -c {shlex.quote(script)}", timeout=12)
         vals: dict[str, str] = {}
         disks_raw: list[str] = []
         for line in r["stdout"].splitlines():
@@ -2342,7 +2507,7 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
 
         all_disks = []
         for raw in disks_raw:
-            cols = raw.split("|")
+            cols = raw.split("|", 6)
             if len(cols) < 7:
                 continue
             device, fstype, size, used, avail, pcent, mount = cols[:7]
@@ -2386,12 +2551,14 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
             except Exception:
                 pass
         cpu_percent = 0.0
-        if "CPU" in vals and "/" in vals["CPU"]:
-            try:
-                used, total = vals["CPU"].split("/")
-                cpu_percent = 100.0 * float(used) / float(total)
-            except Exception:
-                pass
+        try:
+            # Differenz zweier Messungen; /proc/stat zählt seit dem Boot
+            a, b = ([int(x) for x in vals[k].split()[1:9]] for k in ("CPU1", "CPU2"))
+            diff = [y - x for x, y in zip(a, b)]
+            if sum(diff) > 0:
+                cpu_percent = 100.0 * (sum(diff) - diff[3] - diff[4]) / sum(diff)
+        except (KeyError, ValueError, IndexError):
+            pass
 
         return {
             "overlay": overlay,
@@ -2421,10 +2588,9 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
         return {"overlay": overlay, "visible": visible_disks_for(overlay)}
 
     @app.post("/api/disks/visibility")
-    async def api_disk_visibility_set(request: Request, overlay: str = "local",
+    def api_disk_visibility_set(body: dict = Body(...), overlay: str = "local",
                                       _=Depends(check_auth)):
         overlay = ensure_overlay(overlay)
-        body = await request.json()
         mode_sel = str(body.get("mode", "auto"))
         mounts = body.get("mounts", [])
         if not isinstance(mounts, list):
@@ -2479,6 +2645,8 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
     @app.post("/api/processes/{pid}/kill")
     def api_kill(pid: int, overlay: str = "local", _=Depends(check_auth)):
         overlay = ensure_overlay(overlay)
+        if pid <= 0:  # kill 0 / kill -1 träfe ganze Prozessgruppen
+            raise HTTPException(400, "invalid PID")
         if overlay == "local":
             try:
                 psutil.Process(pid).terminate()
@@ -2537,17 +2705,17 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
 
     # ---------- Shell ----------
     @app.post("/api/shell")
-    async def api_shell(request: Request, overlay: str = "local", _=Depends(check_auth)):
+    def api_shell(body: dict = Body(...), overlay: str = "local", _=Depends(check_auth)):
         overlay = ensure_overlay(overlay)
-        body = await request.json()
         cmd = (body.get("cmd") or "").strip()
         use_sudo = bool(body.get("sudo"))
         if not cmd:
             raise HTTPException(400, t("err.no_cmd", lang=lang()))
-        wl = CONFIG.get("shell_whitelist")
-        if wl is not None and not any(cmd.startswith(p) for p in wl):
+        if not shell_allowed(cmd, CONFIG.get("shell_whitelist")):
             raise HTTPException(403, t("err.cmd_not_allowed", lang=lang()))
         if overlay == "local":
+            if use_sudo and hasattr(os, "geteuid") and os.geteuid() != 0:
+                return local_run_cmd(["sudo", "-n", "sh", "-c", cmd], timeout=60)
             return local_run_cmd(cmd, timeout=60)
         conn = ssh.get(overlay)
         return conn.run(cmd, timeout=60, sudo=use_sudo)
@@ -2561,23 +2729,24 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
             if not p.exists():
                 raise HTTPException(404, t("err.path_not_found", lang=lang()))
             if p.is_file():
-                try:
-                    content = p.read_text(errors="replace")[:200_000]
-                except Exception as e:
-                    raise HTTPException(400, str(e))
                 st = p.stat()
-                return {"type": "file", "path": str(p), "content": content,
+                return {"type": "file", "path": str(p),
                         "size": st.st_size, "mode": oct(st.st_mode & 0o777),
                         "uid": st.st_uid, "gid": st.st_gid}
+            if not p.is_dir():
+                raise HTTPException(400, t("err.no_file", lang=lang()))
             entries = []
             try:
-                items = sorted(p.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
+                items = sorted(p.iterdir(), key=lambda x: (not os.path.isdir(x), x.name.lower()))
             except PermissionError:
                 raise HTTPException(403, t("err.no_access", lang=lang()))
             for c in items:
                 try:
-                    st = c.stat()
-                    entries.append({"name": c.name, "is_dir": c.is_dir(),
+                    try:
+                        st = c.stat()
+                    except OSError:
+                        st = c.lstat()  # kaputter Symlink: trotzdem anzeigen
+                    entries.append({"name": c.name, "is_dir": stat.S_ISDIR(st.st_mode),
                                     "size": st.st_size, "mtime": int(st.st_mtime),
                                     "mode": oct(st.st_mode & 0o777),
                                     "uid": st.st_uid, "gid": st.st_gid})
@@ -2586,36 +2755,34 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
             return {"type": "dir", "path": str(p), "entries": entries}
 
         conn = ssh.get(overlay)
-        cmd = f"ls -la --time-style=+%s -- {shlex.quote(path)}"
-        r = conn.run(cmd, timeout=10)
+        abs_path = path.rstrip("/") or "/"
+        q_path = shlex.quote(abs_path)
+        q_dir = shlex.quote(abs_path.rstrip("/") + "/")
+        # NUL-getrennt, damit Symlinks, Leerzeichen und Umbrüche im Namen stimmen.
+        # %Y ist der Typ nach Auflösen von Symlinks.
+        script = (f"if [ -d {q_path} ]; then find {q_dir} -mindepth 1 -maxdepth 1 "
+                  "-printf '%Y\\t%M\\t%u\\t%g\\t%s\\t%T@\\t%f\\0'; "
+                  f"elif [ -e {q_path} ]; then echo FILE; else ls -d -- {q_path}; fi")
+        cmd = f"sh -c {shlex.quote(script)}"
+        r = conn.run(cmd, timeout=15)
         if r["returncode"] != 0 and conn.sudo_password:
-            r = conn.run(cmd, timeout=10, sudo=True)
-        if r["returncode"] != 0:
-            raise HTTPException(400, r["stderr"] or "ls failed")
+            r = conn.run(cmd, timeout=15, sudo=True)
+        if r["returncode"] != 0 and not r["stdout"]:
+            raise HTTPException(400, r["stderr"] or "find failed")
+        if r["stdout"] == "FILE\n":
+            return {"type": "file", "path": abs_path}
         entries = []
-        for line in r["stdout"].splitlines()[1:]:
-            parts = line.split(None, 6)
+        for rec in r["stdout"].split("\0"):
+            parts = rec.split("\t", 6)
             if len(parts) < 7:
                 continue
-            perms, _, owner, group, size_s, mtime, name = parts
-            if name in (".", ".."):
-                continue
-            is_dir = perms.startswith("d")
-            size = 0
-            if not is_dir:
-                try:
-                    size = int(size_s)
-                except Exception:
-                    size = 0
-            try:
-                mtime = int(mtime)
-            except Exception:
-                mtime = 0
-            entries.append({"name": name, "is_dir": is_dir, "size": size,
-                            "mtime": mtime, "mode": perms,
+            kind, perms, owner, group, size_s, mtime, name = parts
+            is_dir = kind == "d"
+            entries.append({"name": name, "is_dir": is_dir,
+                            "size": 0 if is_dir else int(size_s),
+                            "mtime": int(float(mtime)), "mode": perms,
                             "owner": owner, "group": group})
         entries.sort(key=lambda x: (not x["is_dir"], x["name"].lower()))
-        abs_path = path.rstrip("/") or "/"
         return {"type": "dir", "path": abs_path, "entries": entries}
 
     # ---------- Editor ----------
@@ -2627,46 +2794,63 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
             if not p.is_file():
                 raise HTTPException(404, t("err.no_file", lang=lang()))
             try:
-                content = p.read_text(errors="replace")
+                with open(p, "rb") as f:
+                    data = f.read(EDIT_MAX_BYTES + 1)
             except Exception as e:
                 raise HTTPException(400, str(e))
-            if len(content) > 2_000_000:
-                raise HTTPException(413, t("err.file_too_big", lang=lang()))
-            return {"path": str(p), "content": content, "size": p.stat().st_size}
-        conn = ssh.get(overlay)
-        r = conn.run(f"cat -- {shlex.quote(path)}", timeout=30)
-        if r["returncode"] != 0:
-            raise HTTPException(400, r["stderr"] or "read failed")
-        if len(r["stdout"]) > 2_000_000:
+            path = str(p)
+        else:
+            conn = ssh.get(overlay)
+            cmd = f"head -c {EDIT_MAX_BYTES + 1} -- {shlex.quote(path)}"
+            r = conn.run(cmd, timeout=30, raw=True)
+            if r["returncode"] != 0 and conn.sudo_password:
+                r = conn.run(cmd, timeout=30, sudo=True, raw=True)
+            if r["returncode"] != 0:
+                raise HTTPException(400, r["stderr"] or "read failed")
+            data = r["stdout"]
+        if len(data) > EDIT_MAX_BYTES:
             raise HTTPException(413, t("err.file_too_big", lang=lang()))
-        return {"path": path, "content": r["stdout"], "size": len(r["stdout"])}
+        try:
+            content = data.decode("utf-8")
+        except UnicodeDecodeError:
+            content = "\0"
+        if "\0" in content:
+            raise HTTPException(415, t("err.not_text", lang=lang()))
+        # Das Textfeld im Browser wandelt CRLF in LF um; beim Speichern zurückwandeln
+        return {"path": path, "content": content, "size": len(data),
+                "crlf": "\r\n" in content}
 
     @app.post("/api/files/save")
-    async def api_file_save(request: Request, overlay: str = "local",
+    def api_file_save(body: dict = Body(...), overlay: str = "local",
                             _=Depends(check_auth)):
         overlay = ensure_overlay(overlay)
-        body = await request.json()
-        path = str(body.get("path", "")).strip()
-        content = body.get("content", "")
+        path = str(body.get("path") or "")
+        content = str(body.get("content") or "").replace("\r\n", "\n")
+        if body.get("crlf"):
+            content = content.replace("\n", "\r\n")
+        data = content.encode("utf-8")
         if not path:
             raise HTTPException(400, t("err.path_missing", lang=lang()))
         if overlay == "local":
             p = Path(path).expanduser().resolve()
             try:
-                p.write_text(content)
+                p.write_bytes(data)
             except PermissionError:
                 raise HTTPException(403, t("err.no_write", lang=lang()))
+            except OSError as e:
+                raise HTTPException(400, t("err.write_failed", lang=lang(), err=e))
             return {"ok": True}
         conn = ssh.get(overlay)
         tmp_name = f".pcoverlay-edit-{uuid.uuid4().hex}.tmp"
         tmp_path = f"/tmp/{tmp_name}"
         sftp = conn.ensure_sftp()
         try:
-            with sftp.open(tmp_path, "w") as f:
-                f.write(content)
+            with sftp.open(tmp_path, "wx") as f:
+                f.chmod(0o600)  # /tmp ist für alle lesbar
+                f.write(data)
         except Exception as e:
             raise HTTPException(400, t("err.tmp_write", lang=lang(), err=e))
-        mv = f"mv -f -- {shlex.quote(tmp_path)} {shlex.quote(path)}"
+        mv = remote_write_cmd(tmp_path, path)
         r = conn.run(mv, timeout=30)
         if r["returncode"] != 0 and conn.sudo_password:
             r = conn.run(mv, timeout=30, sudo=True)
@@ -2689,28 +2873,25 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
             return FileResponse(str(p), filename=p.name)
         conn = ssh.get(overlay)
         sftp = conn.ensure_sftp()
+        buf = tempfile.SpooledTemporaryFile(max_size=SPOOL_MAX_BYTES)
         try:
-            buf = io.BytesIO()
             sftp.getfo(path, buf)
-            buf.seek(0)
-            data = buf.read()
-            fname = path.rsplit("/", 1)[-1] or "download"
-            return HTMLResponse(data, media_type="application/octet-stream",
-                                headers={"Content-Disposition":
-                                         f'attachment; filename="{fname}"'})
         except Exception as e:
+            buf.close()
             raise HTTPException(400, str(e))
+        buf.seek(0)
+        return StreamingResponse(stream_file(buf), media_type="application/octet-stream",
+                                 headers=attachment(path.rsplit("/", 1)[-1] or "download"))
 
     @app.post("/api/files/download_zip")
-    async def api_download_zip(request: Request, overlay: str = "local",
+    def api_download_zip(body: dict = Body(...), overlay: str = "local",
                                _=Depends(check_auth)):
         overlay = ensure_overlay(overlay)
-        body = await request.json()
         paths = body.get("paths", [])
         if not isinstance(paths, list) or not paths:
             raise HTTPException(400, t("err.no_paths", lang=lang()))
         paths = [str(p) for p in paths]
-        buf = io.BytesIO()
+        buf = tempfile.SpooledTemporaryFile(max_size=SPOOL_MAX_BYTES)
         try:
             if overlay == "local":
                 _zip_local(paths, buf)
@@ -2718,21 +2899,18 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
                 conn = ssh.get(overlay)
                 sftp = conn.ensure_sftp()
                 _zip_remote(sftp, paths, buf, conn)
-        except HTTPException:
-            raise
         except Exception as e:
+            buf.close()
             raise HTTPException(400, t("err.zip_failed", lang=lang(), err=e))
         buf.seek(0)
-        data = buf.read()
-        fname = f"pcoverlay-{int(time.time())}.zip"
-        return HTMLResponse(data, media_type="application/zip",
-                            headers={"Content-Disposition":
-                                     f'attachment; filename="{fname}"'})
+        return StreamingResponse(stream_file(buf), media_type="application/zip",
+                                 headers=attachment(f"pcoverlay-{int(time.time())}.zip"))
 
-    def _zip_local(paths: list[str], buf: io.BytesIO) -> None:
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+    def _zip_local(paths: list[str], buf) -> None:
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED,
+                             strict_timestamps=False) as zf:
             for p in paths:
-                src = Path(p).expanduser().resolve()
+                src = local_path(p)
                 if not src.exists():
                     continue
                 if src.is_file():
@@ -2742,6 +2920,8 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
                     for root, dirs, files in os.walk(src):
                         for fn in files:
                             full = Path(root) / fn
+                            if not full.is_file():
+                                continue  # FIFOs/Sockets würden beim Lesen hängen
                             arc = full.relative_to(base_parent)
                             try:
                                 zf.write(full, arcname=str(arc))
@@ -2749,8 +2929,9 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
                                 continue
 
     def _zip_remote(sftp: paramiko.SFTPClient, paths: list[str],
-                    buf: io.BytesIO, conn: SSHConnection | None = None) -> None:
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                    buf, conn: SSHConnection | None = None) -> None:
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED,
+                             strict_timestamps=False) as zf:
             for p in paths:
                 _zip_remote_add(sftp, p, zf, conn=conn)
 
@@ -2763,33 +2944,34 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
             return
         name = path.rstrip("/").rsplit("/", 1)[-1] or "item"
         arc = name if base is None else base.rstrip("/") + "/" + name
-        import stat as statmod
-        if statmod.S_ISDIR(st.st_mode):
+        if stat.S_ISDIR(st.st_mode):
             try:
                 for entry in sftp.listdir_attr(path):
                     child = path.rstrip("/") + "/" + entry.filename
+                    if stat.S_ISLNK(entry.st_mode or 0):
+                        try:
+                            if stat.S_ISDIR(sftp.stat(child).st_mode or 0):
+                                continue  # Symlink-Schleifen vermeiden
+                        except OSError:
+                            continue  # kaputter Symlink
                     _zip_remote_add(sftp, child, zf, base=arc, conn=conn)
             except Exception:
                 return
-        else:
+        elif stat.S_ISREG(st.st_mode):
             try:
                 with sftp.open(path, "rb") as f:
                     data = f.read()
                 zf.writestr(arc, data)
             except Exception:
                 if conn and conn.sudo_password:
-                    r = conn.run(f"cat -- {shlex.quote(path)} | base64", timeout=120, sudo=True)
+                    r = conn.run(f"cat -- {shlex.quote(path)}", timeout=120,
+                                 sudo=True, raw=True)
                     if r["returncode"] == 0:
-                        import base64 as _b64
-                        try:
-                            data = _b64.b64decode(r["stdout"])
-                            zf.writestr(arc, data)
-                        except Exception:
-                            return
+                        zf.writestr(arc, r["stdout"])
 
     # ---------- Upload ----------
     @app.post("/api/files/upload")
-    async def api_upload(
+    def api_upload(
         file: UploadFile = File(...),
         path: str = Form(...),
         overlay: str = Form("local"),
@@ -2810,7 +2992,7 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
             try:
                 with open(dest, "wb") as f:
                     while True:
-                        chunk = await file.read(1024 * 1024)
+                        chunk = file.file.read(1024 * 1024)
                         if not chunk:
                             break
                         f.write(chunk)
@@ -2824,12 +3006,11 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
         remote_path = target_dir + filename
         sftp = conn.ensure_sftp()
 
-        direct_error: Exception | None = None
         try:
             with sftp.open(remote_path, "wb") as f:
                 f.set_pipelined(True)
                 while True:
-                    chunk = await file.read(1024 * 1024)
+                    chunk = file.file.read(1024 * 1024)
                     if not chunk:
                         break
                     f.write(chunk)
@@ -2838,23 +3019,23 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
             except Exception:
                 size = 0
             return {"ok": True, "path": remote_path, "size": size, "mode": "sftp"}
-        except Exception as e:
-            direct_error = e
+        except Exception:
             if not conn.sudo_password:
                 raise HTTPException(403, t("err.no_write_sudo", lang=lang(), path=remote_path))
 
         try:
-            await file.seek(0)
+            file.file.seek(0)
         except Exception:
             pass
 
         tmp_name = f".pcoverlay-upload-{uuid.uuid4().hex}.bin"
         tmp_path = f"/tmp/{tmp_name}"
         try:
-            with sftp.open(tmp_path, "wb") as f:
+            with sftp.open(tmp_path, "wbx") as f:
+                f.chmod(0o600)
                 f.set_pipelined(True)
                 while True:
-                    chunk = await file.read(1024 * 1024)
+                    chunk = file.file.read(1024 * 1024)
                     if not chunk:
                         break
                     f.write(chunk)
@@ -2863,8 +3044,7 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
 
         try:
             conn.run(f"mkdir -p -- {shlex.quote(target_dir)}", timeout=30, sudo=True)
-            mv = (f"mv -f -- {shlex.quote(tmp_path)} {shlex.quote(remote_path)} "
-                  f"&& chmod 0644 -- {shlex.quote(remote_path)}")
+            mv = remote_write_cmd(tmp_path, remote_path)
             r = conn.run(mv, timeout=60, sudo=True)
             if r["returncode"] != 0:
                 conn.run(f"rm -f -- {shlex.quote(tmp_path)}", timeout=15, sudo=True)
@@ -2886,11 +3066,10 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
 
     # ---------- Delete/Rename/mkdir/chmod/chown ----------
     @app.post("/api/files/delete")
-    async def api_delete(request: Request, overlay: str = "local", _=Depends(check_auth)):
+    def api_delete(body: dict = Body(...), overlay: str = "local", _=Depends(check_auth)):
         if not CONFIG.get("allow_delete", True):
             raise HTTPException(403, t("err.delete_disabled", lang=lang()))
         overlay = ensure_overlay(overlay)
-        body = await request.json()
         paths = body.get("paths", [])
         if not isinstance(paths, list) or not paths:
             raise HTTPException(400, t("err.no_paths", lang=lang()))
@@ -2900,11 +3079,13 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
         if overlay == "local":
             for p in paths:
                 try:
-                    target = Path(p).expanduser().resolve()
-                    if not target.exists():
+                    target = local_path(p)
+                    if target.parent == target:
+                        raise ValueError("refusing to delete /")
+                    if not os.path.lexists(target):
                         results.append({"path": p, "ok": False, "error": "does not exist"})
                         continue
-                    if target.is_dir():
+                    if target.is_dir() and not target.is_symlink():
                         shutil.rmtree(target)
                     else:
                         target.unlink()
@@ -2929,11 +3110,10 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
         return {"ok": all(x["ok"] for x in results), "results": results}
 
     @app.post("/api/files/rename")
-    async def api_rename(request: Request, overlay: str = "local", _=Depends(check_auth)):
+    def api_rename(body: dict = Body(...), overlay: str = "local", _=Depends(check_auth)):
         overlay = ensure_overlay(overlay)
-        body = await request.json()
-        path = str(body.get("path", "")).strip()
-        new_name = str(body.get("new_name", "")).strip()
+        path = str(body.get("path") or "")
+        new_name = str(body.get("new_name") or "")
         if not path or not new_name:
             raise HTTPException(400, t("err.name_required", lang=lang()))
         if "/" in new_name or "\\" in new_name or new_name in (".", ".."):
@@ -2944,11 +3124,11 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
         new_path = parent.rstrip("/") + "/" + new_name
 
         if overlay == "local":
-            src = Path(path).expanduser().resolve()
-            dst = Path(new_path).expanduser().resolve()
-            if not src.exists():
+            src = local_path(path)
+            dst = local_path(new_path)
+            if not os.path.lexists(src):
                 raise HTTPException(404, t("err.src_not_found", lang=lang()))
-            if dst.exists():
+            if os.path.lexists(dst):
                 raise HTTPException(400, t("err.dst_exists", lang=lang()))
             try:
                 src.rename(dst)
@@ -2957,10 +3137,15 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
             return {"ok": True, "path": str(dst)}
 
         conn = ssh.get(overlay)
-        r = conn.run(f"mv -- {shlex.quote(path)} {shlex.quote(new_path)}", timeout=30)
+        # Ohne die Prüfung würde mv ein vorhandenes Ziel überschreiben
+        q_src, q_dst = shlex.quote(path), shlex.quote(new_path)
+        exists = shlex.quote(t("err.dst_exists", lang=lang()))
+        script = (f"if [ -e {q_dst} ] || [ -L {q_dst} ]; then echo {exists} >&2; exit 1; fi; "
+                  f"mv -- {q_src} {q_dst}")
+        mv = f"sh -c {shlex.quote(script)}"
+        r = conn.run(mv, timeout=30)
         if r["returncode"] != 0 and conn.sudo_password:
-            r2 = conn.run(f"mv -- {shlex.quote(path)} {shlex.quote(new_path)}",
-                          timeout=30, sudo=True)
+            r2 = conn.run(mv, timeout=30, sudo=True)
             if r2["returncode"] == 0:
                 return {"ok": True, "path": new_path, "mode": "sudo"}
             raise HTTPException(400, r2["stderr"] or t("err.mv_failed", lang=lang()))
@@ -2969,10 +3154,9 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
         return {"ok": True, "path": new_path}
 
     @app.post("/api/files/mkdir")
-    async def api_mkdir(request: Request, overlay: str = "local", _=Depends(check_auth)):
+    def api_mkdir(body: dict = Body(...), overlay: str = "local", _=Depends(check_auth)):
         overlay = ensure_overlay(overlay)
-        body = await request.json()
-        path = str(body.get("path", "")).strip()
+        path = str(body.get("path") or "")
         name = str(body.get("name", "")).strip()
         if not path or not name:
             raise HTTPException(400, t("err.name_required", lang=lang()))
@@ -2999,43 +3183,41 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
         return {"ok": True, "path": target}
 
     @app.post("/api/files/chmod")
-    async def api_chmod(request: Request, overlay: str = "local", _=Depends(check_auth)):
+    def api_chmod(body: dict = Body(...), overlay: str = "local", _=Depends(check_auth)):
         overlay = ensure_overlay(overlay)
-        body = await request.json()
-        path = str(body.get("path", "")).strip()
+        path = str(body.get("path") or "")
         mode_s = str(body.get("mode", "")).strip()
         if not path or not mode_s:
             raise HTTPException(400, t("err.name_required", lang=lang()))
         if not all(c in "01234567" for c in mode_s):
             raise HTTPException(400, t("err.mode_octal", lang=lang()))
         if overlay == "local":
-            r = local_run_cmd(["chmod", mode_s, path])
+            r = local_run_cmd(["chmod", "--", mode_s, path])
         else:
             conn = ssh.get(overlay)
-            r = conn.run(["chmod", mode_s, path])
+            r = conn.run(["chmod", "--", mode_s, path])
             if r["returncode"] != 0 and conn.sudo_password:
-                r = conn.run(["chmod", mode_s, path], sudo=True)
+                r = conn.run(["chmod", "--", mode_s, path], sudo=True)
         if r["returncode"] != 0:
             raise HTTPException(400, r["stderr"] or t("err.chmod_failed", lang=lang()))
         return {"ok": True}
 
     @app.post("/api/files/chown")
-    async def api_chown(request: Request, overlay: str = "local", _=Depends(check_auth)):
+    def api_chown(body: dict = Body(...), overlay: str = "local", _=Depends(check_auth)):
         overlay = ensure_overlay(overlay)
-        body = await request.json()
-        path = str(body.get("path", "")).strip()
+        path = str(body.get("path") or "")
         owner = str(body.get("owner", "")).strip()
         if not path or not owner:
             raise HTTPException(400, t("err.name_required", lang=lang()))
         if not all(c.isalnum() or c in ":-._" for c in owner):
             raise HTTPException(400, t("err.invalid_owner", lang=lang()))
         if overlay == "local":
-            r = local_run_cmd(["chown", owner, path])
+            r = local_run_cmd(["chown", "--", owner, path])
         else:
             conn = ssh.get(overlay)
-            r = conn.run(["chown", owner, path])
+            r = conn.run(["chown", "--", owner, path])
             if r["returncode"] != 0 and conn.sudo_password:
-                r = conn.run(["chown", owner, path], sudo=True)
+                r = conn.run(["chown", "--", owner, path], sudo=True)
         if r["returncode"] != 0:
             raise HTTPException(400, r["stderr"] or t("err.chown_failed", lang=lang()))
         return {"ok": True}
@@ -3056,8 +3238,7 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
         return out
 
     @app.post("/api/ssh_targets")
-    async def api_ssh_targets_add(request: Request, _=Depends(check_auth)):
-        body = await request.json()
+    def api_ssh_targets_add(body: dict = Body(...), _=Depends(check_auth)):
         name = str(body.get("name", "")).strip()
         host = str(body.get("host", "")).strip()
         user_s = str(body.get("user", "")).strip()
@@ -3065,6 +3246,8 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
             raise HTTPException(400, t("err.fields_required", lang=lang()))
         if name == "local":
             raise HTTPException(400, t("err.local_reserved", lang=lang()))
+        if "/" in name:  # wäre über die URL nicht mehr löschbar
+            raise HTTPException(400, t("err.invalid_name", lang=lang()))
         try:
             port = int(body.get("port", 22))
             if not (1 <= port <= 65535):
@@ -3093,7 +3276,8 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
         existing = CONFIG.setdefault("ssh_targets", [])
         for i, t_ in enumerate(existing):
             if t_["name"] == name:
-                for k in ("password", "key_pass", "key_path", "sudo_password"):
+                keep = ("key_pass", "key_path") if auth == "key" else ("password",)
+                for k in (*keep, "sudo_password"):
                     if k not in entry and k in t_:
                         entry[k] = t_[k]
                 if body.get("clear_sudo"):
@@ -3111,7 +3295,7 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
             test = {"ok": True, "message": t("ok.conn", lang=lang())}
         except Exception as e:
             test = {"ok": False, "message": t("ok.conn_failed", lang=lang(), err=e)}
-        return {"ok": True, "target": entry, "test": test}
+        return {"ok": True, "test": test}
 
     @app.delete("/api/ssh_targets/{name}")
     def api_ssh_targets_delete(name: str, _=Depends(check_auth)):
@@ -3138,8 +3322,7 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
             return {"ok": False, "message": t("ok.test_failed", lang=lang(), err=e)}
 
     @app.post("/api/ssh_targets/{name}/sudo_password")
-    async def api_ssh_targets_sudo(name: str, request: Request, _=Depends(check_auth)):
-        body = await request.json()
+    def api_ssh_targets_sudo(name: str, body: dict = Body(...), _=Depends(check_auth)):
         pw = str(body.get("password", "") or "")
         if not pw:
             raise HTTPException(400, t("err.password_empty", lang=lang()))
@@ -3178,8 +3361,7 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
         }
 
     @app.post("/api/settings/check_port")
-    async def api_check_port(request: Request, _=Depends(check_auth)):
-        body = await request.json()
+    def api_check_port(body: dict = Body(...), _=Depends(check_auth)):
         try:
             port = int(body.get("port"))
         except (TypeError, ValueError):
@@ -3188,13 +3370,12 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
             if port in FORBIDDEN_PORTS:
                 return {"ok": False, "reason": t("err.port_reserved", lang=lang(), port=port)}
             return {"ok": False, "reason": t("err.port_out_of_range", lang=lang())}
-        if not port_is_free(port):
+        if port != CONFIG["port"] and not port_is_free(port):
             return {"ok": False, "reason": t("err.port_busy", lang=lang(), port=port)}
         return {"ok": True, "reason": t("ok.port_free", lang=lang(), port=port)}
 
     @app.post("/api/settings")
-    async def api_settings_set(request: Request, _=Depends(check_auth)):
-        body = await request.json()
+    def api_settings_set(body: dict = Body(...), _=Depends(check_auth)):
         bind_ip = str(body.get("bind_ip", "")).strip() or "0.0.0.0"
         try:
             ipaddress.ip_address(bind_ip)
@@ -3210,7 +3391,7 @@ def build_app(CONFIG: dict, config_path: Path) -> FastAPI:
             raise HTTPException(400, t("err.port_busy", lang=lang(), port=port))
 
         new_user = str(body.get("username", "")).strip() or CONFIG["username"]
-        new_pass = str(body.get("password", "")).strip()
+        new_pass = str(body.get("password") or "")
         new_lang = str(body.get("language", "")).strip()
 
         CONFIG["bind_ip"] = bind_ip
@@ -3665,10 +3846,16 @@ let lastSystem = null;
 let currentFileList = [];
 let currentDir = '/';
 let editorPath = null;
+let editorCrlf = false;
 const selected = new Set();
 const DEFAULT_MIN_AUTO = 5 * 1024 * 1024 * 1024;
 let diskEditDirty = {};
 
+const errText = (data, fallback) => {
+  const d = data.detail;
+  if (Array.isArray(d)) return d.map(x => x.msg || JSON.stringify(x)).join('; ');
+  return d || data.raw || fallback;
+};
 const qs = (url) => {
   const sep = url.includes('?') ? '&' : '?';
   return url + sep + 'overlay=' + encodeURIComponent(currentOverlay);
@@ -3677,14 +3864,14 @@ const api = async (url, opts={}) => {
   const r = await fetch(qs(url), {credentials:'include', ...opts});
   const txt = await r.text();
   let data; try { data = JSON.parse(txt); } catch { data = {raw: txt}; }
-  if (!r.ok) throw new Error(data.detail || data.raw || r.statusText);
+  if (!r.ok) throw new Error(errText(data, r.statusText));
   return data;
 };
 const apiRaw = async (url, opts={}) => {
   const r = await fetch(url, {credentials:'include', ...opts});
   const txt = await r.text();
   let data; try { data = JSON.parse(txt); } catch { data = {raw: txt}; }
-  if (!r.ok) throw new Error(data.detail || data.raw || r.statusText);
+  if (!r.ok) throw new Error(errText(data, r.statusText));
   return data;
 };
 const fmtBytes = b => {
@@ -3698,6 +3885,8 @@ const fmtUptime = s => {
   return d+'d '+h+'h '+m+'m';
 };
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+// Wert als JS-Argument in einem onclick="..."-Attribut
+const jsArg = s => esc(JSON.stringify(String(s)));
 let toastTimer;
 function toast(msg){
   const el = $('toast'); el.textContent = msg; el.classList.add('show');
@@ -3741,7 +3930,7 @@ async function confirmModal(title, message, opts={}) {
 async function promptModal(title, message, defaultValue='', opts={}) {
   return showModal({
     title, okLabel: opts.okLabel, danger: !!opts.danger,
-    bodyHtml: '<p>'+esc(message)+'</p><input id="modalInput" style="width:100%;margin-top:8px" value="'+esc(defaultValue)+'">',
+    bodyHtml: '<p>'+esc(message)+'</p><input id="modalInput" type="'+(opts.password ? 'password' : 'text')+'" style="width:100%;margin-top:8px" value="'+esc(defaultValue)+'">',
     onOk: (back) => back.querySelector('#modalInput').value
   });
 }
@@ -3752,7 +3941,7 @@ async function loadOverlays(){
     overlayList = r.overlays;
     const sel = $('overlaySelect');
     sel.innerHTML = overlayList.map(o =>
-      '<option value="'+o.name+'">'+esc(o.label)+'</option>'
+      '<option value="'+esc(o.name)+'">'+esc(o.label)+'</option>'
     ).join('');
     if (!overlayList.find(o => o.name === currentOverlay)) currentOverlay = 'local';
     sel.value = currentOverlay;
@@ -3777,7 +3966,19 @@ function switchOverlay(name){
   $('diskEditBtn').textContent = t("ui.edit_selection");
   document.body.classList.remove('disk-edit-active');
   diskEditDirty = {};
+  // Nichts vom vorherigen Rechner stehen lassen: Speichern/Löschen/Upload
+  // würden sonst auf dem neu gewählten Rechner landen.
   selected.clear();
+  closeEditor();
+  $('logCard').classList.add('hidden');
+  currentDir = '/';
+  $('filePath').value = '/';
+  $('uploadTarget').textContent = '/';
+  currentFileList = [];
+  lastSystem = null;
+  renderFileTable();
+  $('procBody').innerHTML = $('svcBody').innerHTML = '';
+  $('dashGrid').innerHTML = $('diskListGrid').innerHTML = '';
   updateSelInfo();
   const active = document.querySelector('#nav button.active');
   const tab = active ? active.dataset.tab : 'dash';
@@ -3802,9 +4003,15 @@ document.querySelectorAll('#nav button').forEach(b => {
   };
 });
 
+let dashPending = null;
 async function loadDash(){
+  const ov = currentOverlay;
+  // Bei langsamen/toten SSH-Zielen keine Anfragen aufstauen
+  if (dashPending === ov) return;
+  dashPending = ov;
   try {
     const s = await api('/api/system');
+    if (ov !== currentOverlay) return;
     lastSystem = s;
     $('dashGrid').innerHTML =
       '<div class="stat"><span>'+esc(t("ui.overlay"))+'</span><b style="font-size:14px">'+esc(s.overlay)+'</b></div>' +
@@ -3818,7 +4025,8 @@ async function loadDash(){
     renderDiskList();
     if (!$('diskEditPanel').classList.contains('hidden')) renderDiskEditList();
     $('loadavg').textContent = s.load_avg.map(x=>Number(x).toFixed(2)).join('   ');
-  } catch(e) { toast(t("ui.error", {err: e.message})); }
+  } catch(e) { if (ov === currentOverlay) toast(t("ui.error", {err: e.message})); }
+  finally { if (dashPending === ov) dashPending = null; }
 }
 setInterval(()=>{
   if (document.body.classList.contains('disk-edit-active')) return;
@@ -3849,7 +4057,7 @@ function renderDiskList(){
       '<b>'+d.percent.toFixed(1)+' %</b>' +
       '<span style="color:#888">'+fmtBytes(d.used)+' / '+fmtBytes(d.total)+'</span>' +
       '<span style="color:#666;font-size:11px;display:block;margin-top:4px;word-break:break-all">'+esc(sub)+'</span>' +
-      '<button class="act" style="margin-top:6px" onclick="openDiskInFiles(\''+esc(d.mountpoint).replace(/'/g,"\\'")+'\')">'+esc(t("ui.open_in_files"))+'</button>' +
+      '<button class="act" style="margin-top:6px" onclick="openDiskInFiles('+jsArg(d.mountpoint)+')">'+esc(t("ui.open_in_files"))+'</button>' +
     '</div>';
   }).join('');
 }
@@ -3866,6 +4074,7 @@ function toggleDiskEdit(){
   const showing = !panel.classList.contains('hidden');
   if (showing){
     panel.classList.add('hidden');
+    diskEditDirty = {};
     btn.textContent = t("ui.edit_selection");
     document.body.classList.remove('disk-edit-active');
   } else {
@@ -3953,7 +4162,9 @@ async function resetDiskVisibility(){
 
 async function loadProcs(){
   try {
+    const ov = currentOverlay;
     const list = await api('/api/processes');
+    if (ov !== currentOverlay) return;
     const f = ($('procFilter').value||'').toLowerCase();
     $('procBody').innerHTML = list
       .filter(p => !f || (p.name||'').toLowerCase().includes(f) || (p.cmdline||'').toLowerCase().includes(f))
@@ -3979,7 +4190,9 @@ $('procFilter').oninput = loadProcs;
 
 async function loadSvcs(){
   try {
+    const ov = currentOverlay;
     const list = await api('/api/services');
+    if (ov !== currentOverlay) return;
     const f = ($('svcFilter').value||'').toLowerCase();
     $('svcBody').innerHTML = list
       .filter(s => !f || s.name.toLowerCase().includes(f))
@@ -3990,10 +4203,10 @@ async function loadSvcs(){
           '<td><span class="tag '+cls+'">'+esc(s.active)+'</span></td>' +
           '<td>'+esc(s.sub)+'</td>' +
           '<td>' +
-            '<button class="act" onclick="svcAct(\''+esc(s.name)+'\',\'start\')">'+esc(t("ui.start"))+'</button>' +
-            '<button class="act" onclick="svcAct(\''+esc(s.name)+'\',\'stop\')">'+esc(t("ui.stop"))+'</button>' +
-            '<button class="act" onclick="svcAct(\''+esc(s.name)+'\',\'restart\')">'+esc(t("ui.restart"))+'</button>' +
-            '<button class="act" onclick="svcLogs(\''+esc(s.name)+'\')">'+esc(t("ui.logs"))+'</button>' +
+            '<button class="act" onclick="svcAct('+jsArg(s.name)+',\'start\')">'+esc(t("ui.start"))+'</button>' +
+            '<button class="act" onclick="svcAct('+jsArg(s.name)+',\'stop\')">'+esc(t("ui.stop"))+'</button>' +
+            '<button class="act" onclick="svcAct('+jsArg(s.name)+',\'restart\')">'+esc(t("ui.restart"))+'</button>' +
+            '<button class="act" onclick="svcLogs('+jsArg(s.name)+')">'+esc(t("ui.logs"))+'</button>' +
           '</td>' +
         '</tr>';
       }).join('') || '<tr><td colspan="5" class="muted">'+esc(t("ui.no_services"))+'</td></tr>';
@@ -4021,7 +4234,9 @@ $('svcFilter').oninput = loadSvcs;
 async function loadFiles(){
   try {
     const path = $('filePath').value || '/';
+    const ov = currentOverlay;
     const r = await api('/api/files?path='+encodeURIComponent(path));
+    if (ov !== currentOverlay) return;
     closeEditor();
     if (r.type === 'file'){
       await openEditorFor(r.path);
@@ -4044,27 +4259,27 @@ function refreshFiles(){ loadFiles(); }
 
 function renderFileTable(){
   const rows = currentFileList.map(e => {
-    const safe = e.path.replace(/\\/g,'\\\\').replace(/'/g,"\\'");
+    const safe = jsArg(e.path);
     const checked = selected.has(e.path) ? 'checked' : '';
     const icon = e.is_dir ? '📁' : '📄';
     const mode = e.mode || '';
     const owner = e.owner ? (e.owner + (e.group ? ':' + e.group : '')) : (e.uid != null ? String(e.uid) : '');
     return '<tr>' +
       '<td><input type="checkbox" data-path="'+esc(e.path)+'" '+checked+' onchange="toggleSelect(this)"></td>' +
-      '<td style="cursor:pointer" onclick="openEntry(\''+safe+'\')">'+icon+' '+esc(e.name)+'</td>' +
+      '<td style="cursor:pointer" onclick="openEntry('+safe+')">'+icon+' '+esc(e.name)+'</td>' +
       '<td class="muted">'+esc(mode)+'</td>' +
       '<td class="muted">'+esc(owner)+'</td>' +
       '<td>'+(e.is_dir?'–':fmtBytes(e.size))+'</td>' +
       '<td class="muted">'+new Date(e.mtime*1000).toLocaleString()+'</td>' +
       '<td>' +
         (e.is_dir
-          ? '<button class="act" onclick="event.stopPropagation();deleteEntry(\''+safe+'\')">'+esc(t("ui.delete"))+'</button>'
-          : '<button class="act" onclick="event.stopPropagation();editFile(\''+safe+'\')">'+esc(t("ui.edit"))+'</button>' +
-            '<button class="act" onclick="event.stopPropagation();downloadFile(\''+safe+'\')">'+esc(t("ui.download"))+'</button>' +
-            '<button class="act" onclick="event.stopPropagation();deleteEntry(\''+safe+'\')">'+esc(t("ui.delete"))+'</button>') +
-        '<button class="act" onclick="event.stopPropagation();renameEntry(\''+safe+'\')">'+esc(t("ui.rename"))+'</button>' +
-        '<button class="act" onclick="event.stopPropagation();chmodQuick(\''+safe+'\')">'+esc(t("ui.perms"))+'</button>' +
-        '<button class="act" onclick="event.stopPropagation();chownEntry(\''+safe+'\')">'+esc(t("ui.chown"))+'</button>' +
+          ? '<button class="act" onclick="event.stopPropagation();deleteEntry('+safe+')">'+esc(t("ui.delete"))+'</button>'
+          : '<button class="act" onclick="event.stopPropagation();editFile('+safe+')">'+esc(t("ui.edit"))+'</button>' +
+            '<button class="act" onclick="event.stopPropagation();downloadFile('+safe+')">'+esc(t("ui.download"))+'</button>' +
+            '<button class="act" onclick="event.stopPropagation();deleteEntry('+safe+')">'+esc(t("ui.delete"))+'</button>') +
+        '<button class="act" onclick="event.stopPropagation();renameEntry('+safe+')">'+esc(t("ui.rename"))+'</button>' +
+        '<button class="act" onclick="event.stopPropagation();chmodQuick('+safe+')">'+esc(t("ui.perms"))+'</button>' +
+        '<button class="act" onclick="event.stopPropagation();chownEntry('+safe+')">'+esc(t("ui.chown"))+'</button>' +
       '</td>' +
     '</tr>';
   }).join('');
@@ -4099,8 +4314,11 @@ $('filePath').addEventListener('keydown', e=>{ if(e.key==='Enter') loadFiles(); 
 async function editFile(p){ await openEditorFor(p); }
 async function openEditorFor(p){
   try {
+    const ov = currentOverlay;
     const r = await api('/api/files/edit?path=' + encodeURIComponent(p));
+    if (ov !== currentOverlay) return;
     editorPath = r.path;
+    editorCrlf = !!r.crlf;
     $('fileView').classList.remove('hidden');
     $('fileViewName').textContent = r.path;
     $('editorHint').textContent = r.size + ' B';
@@ -4117,10 +4335,10 @@ async function saveEditor(){
   try {
     await api('/api/files/save', {
       method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({path: editorPath, content: $('editorArea').value})
+      body: JSON.stringify({path: editorPath, content: $('editorArea').value, crlf: editorCrlf})
     });
     toast(t("ui.saved"));
-    $('editorHint').textContent = $('editorArea').value.length + ' B';
+    $('editorHint').textContent = new Blob([$('editorArea').value]).size + ' B';
   } catch(e){ toast(t("ui.error", {err: e.message})); }
 }
 
@@ -4132,7 +4350,9 @@ async function downloadSelectionZip(){
       headers: {'Content-Type':'application/json'},
       body: JSON.stringify({paths: [...selected]})
     });
-    if (!r.ok){ throw new Error(await r.text()); }
+    if (!r.ok){ const txt = await r.text();
+      let data; try { data = JSON.parse(txt); } catch { data = {raw: txt}; }
+      throw new Error(errText(data, r.statusText)); }
     const blob = await r.blob();
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -4291,19 +4511,19 @@ function upUpdateTotal(doneCount, totalCount, pct){
   $('uploadTotalBar').firstElementChild.style.width = pct.toFixed(2) + '%';
   if (pct >= 100) $('uploadTotalBar').classList.add('done');
 }
-function uploadSingle(file, targetDir, idx, onProgress){
+function uploadSingle(file, targetDir, overlay, onProgress){
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     const fd = new FormData();
     fd.append('file', file);
     fd.append('path', targetDir);
-    fd.append('overlay', currentOverlay);
+    fd.append('overlay', overlay);
     xhr.upload.onprogress = (ev) => { if (ev.lengthComputable) onProgress(ev.loaded, ev.total, null); };
     xhr.upload.onload = () => { onProgress(file.size, file.size, t("ui.upload_processing")); };
     xhr.onload = () => {
       let data; try { data = JSON.parse(xhr.responseText); } catch { data = {raw: xhr.responseText}; }
       if (xhr.status >= 200 && xhr.status < 300) resolve(data);
-      else reject(new Error(data.detail || data.raw || ('HTTP ' + xhr.status)));
+      else reject(new Error(errText(data, 'HTTP ' + xhr.status)));
     };
     xhr.onerror = () => reject(new Error('network error'));
     xhr.open('POST', '/api/files/upload', true);
@@ -4314,7 +4534,8 @@ function uploadSingle(file, targetDir, idx, onProgress){
 async function uploadFiles(files){
   if (!files || files.length === 0) return;
   const list = Array.from(files);
-  const targetDir = $('uploadTarget').textContent.trim() || '/';
+  const targetDir = currentDir;
+  const overlay = currentOverlay;  // Wechsel während des Uploads ignorieren
   const totalBytes = list.reduce((s, f) => s + f.size, 0);
   const sizeByIdx = list.map(f => f.size);
   const loadedByIdx = new Array(list.length).fill(0);
@@ -4323,14 +4544,15 @@ async function uploadFiles(files){
   list.forEach((f, i) => upAddItem(i, f.name, f.size));
   const recomputeTotal = () => {
     const loaded = loadedByIdx.reduce((a, b) => a + b, 0);
-    const pct = totalBytes > 0 ? (loaded / totalBytes) * 100 : 0;
+    const pct = totalBytes > 0 ? (loaded / totalBytes) * 100
+                               : (doneCount === list.length ? 100 : 0);
     upUpdateTotal(doneCount, list.length, pct);
   };
   recomputeTotal();
   for (let i = 0; i < list.length; i++){
     const f = list[i];
     try {
-      const res = await uploadSingle(f, targetDir, i, (sent, total, phase) => {
+      const res = await uploadSingle(f, targetDir, overlay, (sent, total, phase) => {
         loadedByIdx[i] = sent;
         upSetProgress(i, sent, total, phase);
         recomputeTotal();
@@ -4396,10 +4618,10 @@ async function loadSshTargets(){
         '<td><span class="tag ssh">'+esc(t_.auth||'password')+'</span></td>' +
         '<td>'+sudoTag+'</td>' +
         '<td>' +
-          '<button class="act" onclick="testSshTarget(\''+esc(t_.name)+'\')">'+esc(t("ui.test"))+'</button>' +
-          '<button class="act" onclick="editSshTarget(\''+esc(t_.name)+'\')">'+esc(t("ui.edit_btn"))+'</button>' +
-          '<button class="act" onclick="promptSudoPassword(\''+esc(t_.name)+'\')">'+esc(t("ui.sudo_password_btn"))+'</button>' +
-          '<button class="act danger" onclick="delSshTarget(\''+esc(t_.name)+'\')">'+esc(t("ui.delete_btn"))+'</button>' +
+          '<button class="act" onclick="testSshTarget('+jsArg(t_.name)+')">'+esc(t("ui.test"))+'</button>' +
+          '<button class="act" onclick="editSshTarget('+jsArg(t_.name)+')">'+esc(t("ui.edit_btn"))+'</button>' +
+          '<button class="act" onclick="promptSudoPassword('+jsArg(t_.name)+')">'+esc(t("ui.sudo_password_btn"))+'</button>' +
+          '<button class="act danger" onclick="delSshTarget('+jsArg(t_.name)+')">'+esc(t("ui.delete_btn"))+'</button>' +
         '</td>' +
       '</tr>';
     }).join('') || '<tr><td colspan="7" class="muted">'+esc(t("ui.no_targets"))+'</td></tr>';
@@ -4450,9 +4672,10 @@ async function delSshTarget(name){
   try {
     await apiRaw('/api/ssh_targets/'+encodeURIComponent(name), {method:'DELETE'});
     toast(t("ui.target_deleted"));
-    if (currentOverlay === name) currentOverlay = 'local';
-    await loadSshTargets();
+    const wasActive = currentOverlay === name;
+    if (wasActive) currentOverlay = 'local';
     await loadOverlays();
+    if (wasActive) switchOverlay('local'); else await loadSshTargets();
   } catch(e){ toast(t("ui.error", {err: e.message})); }
 }
 async function testSshTarget(name){
@@ -4463,7 +4686,7 @@ async function testSshTarget(name){
 }
 async function promptSudoPassword(name){
   const pw = await promptModal(t("ui.sudo_pw_title"), t("ui.sudo_pw_prompt", {name}), '',
-                               {okLabel: t("ui.set")});
+                               {password: true, okLabel: t("ui.set")});
   if (!pw) return;
   try {
     const r = await apiRaw('/api/ssh_targets/'+encodeURIComponent(name)+'/sudo_password', {
@@ -4532,6 +4755,7 @@ async function saveSettings(){
     });
     toast(r.message || t("ui.saved"));
     if (r.new_url) $('currentBind').textContent = t("ui.config_saved", {url: r.new_url});
+    if (language !== I18N.lang) setTimeout(() => location.reload(), 1500);
   } catch(e){ toast(t("ui.error", {err: e.message})); }
 }
 

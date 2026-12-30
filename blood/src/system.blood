@@ -1,0 +1,234 @@
+/// Systeminfos, Prozesse, Dienste und Shell-Whitelist.
+namespace pcoverlay
+
+pub const DISK_MIN_AUTO: u64 = 5_368_709_120
+
+@derive(std.Json)
+pub struct Disk {
+    pub device: str
+    pub mountpoint: str
+    pub fstype: str
+    pub total: u64
+    pub used: u64
+    pub free: u64
+    pub percent: f64
+    pub small: bool
+}
+
+@derive(std.Json)
+pub struct System {
+    pub overlay: str
+    pub hostname: str = ""
+    pub platform: str = ""
+    pub uptime_sec: u64 = 0
+    pub cpu_percent: f64 = 0.0
+    pub cpu_count: u64 = 1
+    pub load_avg: Vec<f64> = [0.0, 0.0, 0.0]
+    pub mem_total: u64 = 0
+    pub mem_used: u64 = 0
+    pub mem_percent: f64 = 0.0
+    pub disks: Vec<Disk> = []
+    pub all_disks: Vec<Disk> = []
+    pub visible_disks: Option<Vec<str>> = .None
+    pub auto_filter_bytes: u64 = DISK_MIN_AUTO
+    pub has_sudo: bool = false
+    pub bind_ip: str = ""
+    pub port: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Proc {
+    pub pid: u64
+    pub name: str
+    pub username: str
+    pub cpu_percent: f64
+    pub memory_percent: f64
+    pub cmdline: str
+}
+
+@derive(std.Json)
+pub struct Unit {
+    pub name: str
+    pub load: str
+    pub active: str
+    pub sub: str
+}
+
+/// LC_ALL=C, weil `free` und Co. sonst übersetzte Ausgaben liefern. Die CPU-Last ist die
+/// Differenz zweier Messungen, denn /proc/stat zählt seit dem Boot.
+pub const SYSTEM_SCRIPT: str = r#"export LC_ALL=C
+echo "HOST=$(uname -n)"; echo "OS=$(uname -s -r)"; echo "CPUS=$(nproc)"
+echo "UPTIME=$(cut -d. -f1 /proc/uptime)"; echo "LOAD=$(cut -d' ' -f1-3 /proc/loadavg)"
+awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{printf "MEM=%.0f %.0f\n", t*1024, (t-a)*1024}' /proc/meminfo
+df -B1 -x tmpfs -x devtmpfs -x squashfs -x overlay --output=source,fstype,size,used,avail,target 2>/dev/null | awk 'NR>1{m=$6; for(i=7;i<=NF;i++) m=m" "$i; print "DISK="$1"|"$2"|"$3"|"$4"|"$5"|"m}'
+echo "ROOT=$(df -B1 / | awk 'NR==2{print $1"|?|"$2"|"$3"|"$4"|/"}')"
+echo "CPU1=$(head -n1 /proc/stat)"; sleep 0.3; echo "CPU2=$(head -n1 /proc/stat)""#
+
+pub const PROCS_SCRIPT: str = "LC_ALL=C ps -eo pid=,user:32=,pcpu=,pmem=,comm=,args= --sort=-pcpu | head -n 150"
+pub const UNITS_SCRIPT: str = "LC_ALL=C systemctl list-units --type=service --all --no-pager --no-legend --plain"
+
+/// Leerzeichen-getrennte Felder ohne leere.
+pub fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.replace("\t", " ").split(" ") {
+        if !w.is_empty() { out.push(w.clone()) }
+    }
+    out
+}
+
+priv fn num(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+priv fn float(s: str) -> f64 { std.num.parse_f64(s) ?? 0.0 }
+
+priv fn percent_of(part: u64, whole: u64) -> f64 {
+    if whole == 0 { 0.0 } else { 100.0 * part.to_f64() / whole.to_f64() }
+}
+
+priv fn parse_disk(line: str) -> Option<Disk> {
+    let f = line.split("|")
+    if f.len() < 6 { return .None }
+    let total = num(f[2])
+    if total == 0 { return .None }
+    let used = num(f[3])
+    let free = num(f[4])
+    .Some(Disk {
+        device: f[0].clone(), fstype: f[1].clone(), mountpoint: f[5].clone(),
+        total, used, free, percent: percent_of(used, used + free), small: total < DISK_MIN_AUTO,
+    })
+}
+
+priv fn cpu_load(first: str, second: str) -> f64 {
+    let a = words(first)
+    let b = words(second)
+    if a.len() < 9 || b.len() < 9 { return 0.0 }
+    let total: u64 = 0
+    let idle: u64 = 0
+    for i in 1u64..9 {
+        let x = num(a[i])
+        let y = num(b[i])
+        let d = if y > x { y - x } else { 0 }
+        total += d
+        if i == 4 || i == 5 { idle += d }
+    }
+    percent_of(total - idle, total)
+}
+
+/// Wertet die Ausgabe von `SYSTEM_SCRIPT` aus.
+pub fn parse_system(overlay: str, out: str, visible: Option<Vec<str>>) -> System {
+    let s = System { overlay: overlay.clone(), visible_disks: visible.clone() }
+    let root: Option<Disk> = .None
+    let cpu1 = ""
+    for line in out.lines() {
+        let at = line.find("=") ?? continue
+        let v = line[at + 1..].clone()
+        match line[0..at].clone() {
+            "HOST" => s.hostname = v
+            "OS" => s.platform = v
+            "CPUS" => s.cpu_count = num(v)
+            "UPTIME" => s.uptime_sec = num(v)
+            "LOAD" => s.load_avg = [float(w) for w in words(v)]
+            "MEM" => {
+                let m = words(v)
+                if m.len() == 2 {
+                    s.mem_total = num(m[0])
+                    s.mem_used = num(m[1])
+                    s.mem_percent = percent_of(s.mem_used, s.mem_total)
+                }
+            }
+            "DISK" => {
+                if parse_disk(v) is .Some(d) { s.all_disks.push(d.clone()) }
+            }
+            "ROOT" => root = parse_disk(v)
+            "CPU1" => cpu1 = v
+            "CPU2" => s.cpu_percent = cpu_load(cpu1, v)
+            _ => {}
+        }
+    }
+    if s.all_disks.is_empty() && root is .Some(d) { s.all_disks.push(d.clone()) }
+    s.all_disks.sort_by { a, b => a.mountpoint.cmp(b.mountpoint) }
+    for d in s.all_disks {
+        let show = if visible is .Some(list) { list.contains(d.mountpoint) } else { !d.small }
+        if show { s.disks.push(d.clone()) }
+    }
+    s
+}
+
+pub fn parse_procs(out: str) -> Vec<Proc> {
+    let list: Vec<Proc> = []
+    for line in out.lines() {
+        let f = words(line)
+        if f.len() < 5 { continue }
+        let args = if f.len() > 5 { std.text.join(f.slice(5, f.len()), " ") } else { f[4].clone() }
+        list.push(Proc {
+            pid: num(f[0]), username: f[1].clone(), cpu_percent: float(f[2]),
+            memory_percent: float(f[3]), name: f[4].clone(), cmdline: args,
+        })
+    }
+    list
+}
+
+pub fn parse_units(out: str) -> Vec<Unit> {
+    let list: Vec<Unit> = []
+    for line in out.lines() {
+        let f = words(line)
+        if f.len() < 4 { continue }
+        list.push(Unit { name: f[0].clone(), load: f[1].clone(), active: f[2].clone(), sub: f[3].clone() })
+    }
+    list
+}
+
+priv fn only_chars(s: str, extra: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !plain && !extra.contains(s[i..i + 1]) { return false }
+    }
+    true
+}
+
+pub fn unit_ok(name: str) -> bool {
+    !name.is_empty() && name.len() <= 256 && !name.starts_with("-") && std.text.is_ascii(name) && only_chars(name, "@._-:\\")
+}
+
+pub fn owner_ok(s: str) -> bool {
+    !s.is_empty() && !s.starts_with("-") && std.text.is_ascii(s) && only_chars(s, ":-._")
+}
+
+pub fn mode_ok(s: str) -> bool {
+    if s.is_empty() || s.len() > 4 { return false }
+    for i in 0..s.len() {
+        if s.byte(i) < '0' || s.byte(i) > '7' { return false }
+    }
+    true
+}
+
+/// Prüft `cmd` gegen die Präfix-Whitelist. Verkettung und Umleitung sind mit Whitelist verboten,
+/// sonst ließen sich beliebige weitere Befehle anhängen.
+pub fn shell_allowed(cmd: str, whitelist: Option<Vec<str>>) -> bool {
+    let list = whitelist.clone() ?? return true
+    for bad in [";", "&", "|", "`", "$", "<", ">", "(", ")", "\n", "\r"] {
+        if cmd.contains(bad) { return false }
+    }
+    for entry in list {
+        let p = entry.trim()
+        if !p.is_empty() && (cmd == p || cmd.starts_with("$p ")) { return true }
+    }
+    false
+}
+
+test "Whitelist lässt sich nicht umgehen" {
+    let w: Option<Vec<str>> = .Some(["ls", "systemctl status"])
+    assert shell_allowed("ls -l", w) && shell_allowed("systemctl status x", w)
+    assert !shell_allowed("ls; id", w) && !shell_allowed("lsof", w) && !shell_allowed("ls $$(id)", w)
+    assert !shell_allowed("systemctl stop x", w) && shell_allowed("a; b", .None)
+}
+
+test "Systemausgabe" {
+    let s = parse_system("local", "HOST=h\nLOAD=0.50 1.00 2.00\nMEM=100 25\nDISK=/dev/a|ext4|6000000000|1|3|/mnt/a b\nDISK=/dev/b|ext4|10|1|3|/s\nCPU1=cpu 0 0 0 0 0 0 0 0\nCPU2=cpu 30 0 0 60 10 0 0 0\n", .None)
+    assert s.hostname == "h" && s.mem_percent == 25.0 && s.cpu_percent == 30.0
+    assert s.disks.len() == 1 && s.disks[0].mountpoint == "/mnt/a b" && s.all_disks.len() == 2
+}
+
+test "Namen für Dienste, Besitzer und Rechte" {
+    assert unit_ok("a@b\\x2d.service") && !unit_ok("--host=x") && !unit_ok("a b")
+    assert owner_ok("www-data:adm") && !owner_ok("-R") && mode_ok("0755") && !mode_ok("888")
+}

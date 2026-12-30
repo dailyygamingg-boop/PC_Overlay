@@ -1,0 +1,840 @@
+/// HTTP-Schnittstelle: Login, Schutz vor fremden Webseiten und alle /api-Routen.
+namespace pcoverlay
+
+/// Größte Anfrage. Dateien kommen in Stücken von 8 MiB, ihre Gesamtgröße ist nicht begrenzt.
+pub const MAX_BODY: u64 = 16_777_216
+/// Muss samt Rahmen in die 256-KiB-Warteschlange von `http.Outcome.Pull` passen, sonst bricht
+/// der Download ab.
+priv const PULL_CHUNK: u64 = 131_072
+
+priv const R_INDEX: u32 = 1
+priv const R_OVERLAYS: u32 = 2
+priv const R_SYSTEM: u32 = 3
+priv const R_DISKS_GET: u32 = 4
+priv const R_DISKS_SET: u32 = 5
+priv const R_PROCS: u32 = 6
+priv const R_KILL: u32 = 7
+priv const R_UNITS: u32 = 8
+priv const R_UNIT_ACT: u32 = 9
+priv const R_UNIT_LOGS: u32 = 10
+priv const R_SHELL: u32 = 11
+priv const R_FILES: u32 = 12
+priv const R_EDIT: u32 = 13
+priv const R_SAVE: u32 = 14
+priv const R_DOWNLOAD: u32 = 15
+priv const R_ZIP: u32 = 16
+priv const R_UPLOAD: u32 = 17
+priv const R_DELETE: u32 = 18
+priv const R_RENAME: u32 = 19
+priv const R_MKDIR: u32 = 20
+priv const R_CHMOD: u32 = 21
+priv const R_CHOWN: u32 = 22
+priv const R_SSH_LIST: u32 = 23
+priv const R_SSH_ADD: u32 = 24
+priv const R_SSH_DEL: u32 = 25
+priv const R_SSH_TEST: u32 = 26
+priv const R_SSH_SUDO: u32 = 27
+priv const R_SET_GET: u32 = 28
+priv const R_SET_PORT: u32 = 29
+priv const R_SET: u32 = 30
+priv const R_UPLOAD_BEGIN: u32 = 31
+
+// ---------- Antworten ----------
+
+@derive(std.Json)
+struct Detail { detail: str }
+@derive(std.Json)
+struct Done { ok: bool = true }
+@derive(std.Json)
+struct Message { ok: bool, message: str }
+@derive(std.Json)
+struct Reason { ok: bool, reason: str }
+@derive(std.Json)
+struct ShellResult { returncode: i64, stdout: str, stderr: str }
+@derive(std.Json)
+struct Logs { output: str }
+@derive(std.Json)
+struct EditFile { path: str, content: str, size: u64, crlf: bool }
+@derive(std.Json)
+struct Uploaded { ok: bool, path: str, size: u64, mode: str }
+@derive(std.Json)
+struct UploadState { have: u64 }
+@derive(std.Json)
+struct Deleted { path: str, ok: bool, error: str }
+@derive(std.Json)
+struct DeleteResult { ok: bool, results: Vec<Deleted> }
+@derive(std.Json)
+struct Visibility { ok: bool, visible: Option<Vec<str>> }
+@derive(std.Json)
+struct SshSaved { ok: bool, r#test: Message }
+@derive(std.Json)
+struct Overlay {
+    name: str
+    label: str
+    r#type: str
+    @std.Json(omit_empty)
+    host: Option<str> = .None
+    @std.Json(omit_empty)
+    port: Option<u64> = .None
+    @std.Json(omit_empty)
+    user: Option<str> = .None
+    has_sudo: bool = false
+}
+@derive(std.Json)
+struct Overlays { app: str, language: str, overlays: Vec<Overlay> }
+@derive(std.Json)
+struct Address { iface: str, ip: str, family: str }
+@derive(std.Json)
+struct Settings {
+    bind_ip: str
+    port: u64
+    username: str
+    language: str
+    available_ips: Vec<Address>
+    allow_delete: bool
+}
+@derive(std.Json)
+struct SettingsSaved { ok: bool, message: str, new_url: str }
+
+priv fn json<T: std.Json>(x: T) -> http.Outcome { .Reply(http.Response.json(200, x)) }
+
+priv fn error_reply(status: u16, msg: str) -> http.Response {
+    http.Response.json(status, Detail { detail: msg.clone() })
+}
+
+// ---------- Anfrage lesen ----------
+
+priv fn query(req: http.Request, name: str) -> str {
+    let raw = std.text.from_utf8_lossy(req.query())
+    for pair in raw.split("&") {
+        let at = pair.find("=") ?? continue
+        if pair[0..at] == name {
+            let out = ""
+            std.enc.push_percent_decode_form_lossy(mut out, pair[at + 1..])
+            return out
+        }
+    }
+    ""
+}
+
+priv fn param(req: http.Request, i: u64) -> str { req.param(i) ?? "" }
+
+priv fn body_of(req: http.Request) -> std.json.Value fails { Fail } {
+    std.json.decode_bytes<std.json.Value>(req.body_bytes()) catch {
+        e => fail Fail { status: 400, msg: "JSON: $e" }
+    }
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) && x is .Str(s) { s.clone() } else { "" }
+}
+
+/// Text oder `.None`, wenn er fehlt oder leer ist.
+priv fn filled(v: std.json.Value, key: str) -> Option<str> {
+    let s = text_of(v, key)
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+priv fn flag_of(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) && x is .Bool(b) { b } else { false }
+}
+
+/// Zahl, auch wenn sie als Text kommt.
+priv fn number_of(v: std.json.Value, key: str) -> Option<u64> {
+    let x = v.get_view(key) ?? return .None
+    match x {
+        .Number(n) => (try std.num.parse_u64(n.text)).ok()
+        .Str(s) => (try std.num.parse_u64(s)).ok()
+        _ => .None
+    }
+}
+
+priv fn list_of(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(x) && x is .List(items) {
+        for i in 0..items.len() {
+            if items.get(i) is .Str(s) { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+// ---------- Login ----------
+
+priv fn login_ok(req: http.Request, cfg: Config) -> bool {
+    let header = req.header("authorization") ?? return false
+    if header.len() < 6 || !std.text.eq_ignore_ascii_case(header[0..6], "basic ") { return false }
+    let raw = (try std.enc.base64_decode_vec(header[6..].trim(), .Standard)).ok() ?? return false
+    let at = raw.view_of().find_byte(0, raw.len(), ':')
+    if at == raw.len() { return false }
+    let user = std.text.from_utf8_lossy(raw.view_of()[0..at])
+    let pass = std.text.from_utf8_lossy(raw.view_of()[at + 1..])
+    let user_ok = std.crypto.ct_eq(user, cfg.username)
+    let pass_ok = verify_password(pass, cfg.password_hash.clone() ?? "")
+    user_ok && pass_ok
+}
+
+/// Browser schicken Basic-Auth auch bei Anfragen fremder Seiten mit (CSRF).
+pub fn cross_site(fetch_site: Option<str>, origin: Option<str>, host: str) -> bool {
+    if fetch_site is .Some(s) { return s != "same-origin" && s != "none" }
+    let o = origin.clone() ?? return false // kein Browser, z. B. curl
+    let at = o.find("://") ?? return true
+    !std.text.eq_ignore_ascii_case(o[at + 3..], host)
+}
+
+/// Prüft eine Anfrage, bevor ihr Inhalt gelesen wird.
+priv fn refuse(req: http.Request) -> Option<http.Response> needs { State } {
+    let cfg = State.snapshot().config
+    if req.header("x-forwarded-for") is .Some(list) {
+        // Hinter einem Proxy zählt zusätzlich die Adresse, die er meldet
+        let hops = list.split(",")
+        let last = hops[hops.len() - 1].trim()
+        let allowed = if ip_bytes(last) is .Some(ip) { ip_allowed(ip, cfg.allowed_networks) } else { false }
+        if !allowed { return .Some(error_reply(403, tr1(cfg.language, "err.network", "ip", last))) }
+    }
+    let safe = req.method() is .Get | .Head
+    if !safe && cross_site(req.header("sec-fetch-site"), req.header("origin"), req.header("host") ?? "") {
+        return .Some(error_reply(403, tr(cfg.language, "err.cross_site")))
+    }
+    if !login_ok(req, cfg) {
+        return .Some(error_reply(401, tr(cfg.language, "err.auth"))
+            .with_header("WWW-Authenticate", "Basic realm=\"PC Overlay\", charset=\"UTF-8\""))
+    }
+    .None
+}
+
+// ---------- Hilfen für die Handler ----------
+
+/// Alles, was ein Handler braucht: Laufzeit, Konfiguration, Sprache.
+priv struct Ctx {
+    rt: Runtime
+    cfg: Config
+    version: u64
+    lang: str
+}
+
+priv fn Ctx.fail_with(c: Ctx, status: u16, key: str) -> Fail { Fail { status, msg: tr(c.lang, key) } }
+
+priv fn Ctx.host(c: Ctx, name: str) -> Host fails { Fail } {
+    if name.is_empty() || name == "local" { return .Local }
+    for t in c.cfg.ssh_targets {
+        if t.name == name { return .Remote(t.clone()) }
+    }
+    fail Fail { status: 404, msg: tr1(c.lang, "err.overlay_not_found", "name", name) }
+}
+
+priv fn Ctx.exec(c: Ctx, h: Host, script: str) -> Ran needs { std.sys.Process } fails { Fail } {
+    run_or_sudo(c.rt, c.lang, h, Job { script: script.clone() })?
+}
+
+/// Führt `script` aus und macht aus einem Fehlercode eine Meldung.
+priv fn Ctx.must(c: Ctx, h: Host, script: str, key: str) needs { std.sys.Process } fails { Fail } {
+    let r = c.exec(h, script)?
+    if r.ok() { return }
+    let why = r.err.trim()
+    fail Fail { status: 400, msg: if why.is_empty() { tr(c.lang, key) } else { why.clone() } }
+}
+
+priv fn Ctx.save(c: Ctx, move cfg: Config) needs { State } fails { Fail } {
+    let saved = State.store(move cfg, c.version) catch {
+        std.sys.IoError { kind, .. } => fail Fail { status: 500, msg: tr1(c.lang, "err.write_failed", "err", "$kind") }
+    }
+    if !saved { fail Fail { status: 409, msg: tr(c.lang, "err.save_failed") } }
+}
+
+priv fn Ctx.path(c: Ctx, raw: str) -> str fails { Fail } {
+    if raw.is_empty() || raw.contains("\0") { fail c.fail_with(400, "err.path_missing") }
+    clean_path(raw)
+}
+
+priv fn temp_file(rt: Runtime) -> str needs { State } { "${rt.dir}/tmp-${State.next_id()}" }
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) ?? () }
+
+/// Streamt `file` als Download an den Browser.
+priv fn send_file(meta: http.RequestMeta, file: str, temp: bool, pieces: bool, name: str, mime: str) -> http.Outcome needs { State } {
+    let enc = ""
+    std.enc.push_percent(mut enc, name, std.enc.PercentSet.Component)
+    let head = (try {
+        http.ResponseHead.ok()
+            .with_content_type(mime)?
+            .with_header("Content-Disposition", "attachment; filename*=UTF-8''$enc")?
+    }).ok() ?? return .Reply(http.Response.status(500))
+    State.begin(meta.conn_id.raw(), Transfer { path: file.clone(), temp, pieces })
+    .Pull { head: move head }
+}
+
+/// Bringt `data` nach `dest` und behält dabei Besitzer, Rechte und Symlinks.
+priv fn put_file(c: Ctx, h: Host, data: [u8], dest: str) -> str needs { State, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let local = temp_file(c.rt)
+    defer remove_quiet(local)
+    write_private(local, data, 384) catch {
+        std.sys.IoError { kind, .. } => fail Fail { status: 500, msg: tr1(c.lang, "err.tmp_write", "err", "$kind") }
+    }
+    let staged = if h is .Local { local.clone() } else {
+        let t = "/tmp/.pcoverlay-${std.enc.hex_str(std.crypto.sha256("${c.rt.dir}$local"))}"
+        let q = quote(t)
+        let up = run(c.rt, c.lang, h, Job { script: "umask 077; set -C; cat > $q", stdin: local.clone(), timeout_s: 3600 })?
+        if !up.ok() { fail Fail { status: 400, msg: tr1(c.lang, "err.tmp_write", "err", up.err.trim()) } }
+        t
+    }
+    let script = install_script(staged, dest)
+    let r = run(c.rt, c.lang, h, Job { script: script.clone(), timeout_s: 600 })?
+    if r.ok() { return "direct" }
+    let why = r.err.trim().clone()
+    if h.can_sudo() {
+        let again = run(c.rt, c.lang, h, Job { script, sudo: true, timeout_s: 600 })?
+        if again.ok() { return "sudo" }
+        why = again.err.trim().clone()
+    }
+    if !(h is .Local) { let _ = run(c.rt, c.lang, h, Job { script: "rm -f -- ${quote(staged)}" })? }
+    fail Fail { status: 403, msg: if why.is_empty() { tr(c.lang, "err.no_write") } else { why } }
+}
+
+priv fn own_url(cfg: Config, bind: str, port: u64) -> str needs { std.sys.Process } {
+    let host = if bind == "0.0.0.0" || bind == "::" { lan_ip() } else { bind.clone() }
+    if host.contains(":") { "http://[$host]:$port" } else { "http://$host:$port" }
+}
+
+// ---------- Handler ----------
+
+priv fn handle_target_test(c: Ctx, t: Target) -> Message needs { std.sys.Process } {
+    disconnect(c.rt, t)
+    try {
+        let r = run(c.rt, c.lang, .Remote(t.clone()), Job { script: "true", timeout_s: 15 })?
+        if r.ok() { Message { ok: true, message: tr(c.lang, "ok.conn") } }
+        else { Message { ok: false, message: tr1(c.lang, "ok.conn_failed", "err", r.err.trim()) } }
+    } catch { Fail { msg, .. } => Message { ok: false, message: msg.clone() } }
+}
+
+priv fn save_target(c: Ctx, body: std.json.Value) -> http.Outcome needs { State, std.sys.Process } fails { Fail } {
+    let name = text_of(body, "name").trim().clone()
+    let host = text_of(body, "host").trim().clone()
+    let user = text_of(body, "user").trim().clone()
+    if name.is_empty() || host.is_empty() || user.is_empty() { fail c.fail_with(400, "err.fields_required") }
+    if name == "local" { fail c.fail_with(400, "err.local_reserved") }
+    // "/" wäre über die URL nicht mehr löschbar
+    if name.contains("/") { fail c.fail_with(400, "err.invalid_name") }
+    let port = number_of(body, "port") ?? 22
+    if port == 0 || port > 65535 { fail c.fail_with(400, "err.invalid_port") }
+    let auth = text_of(body, "auth")
+    if auth.is_empty() { auth = "password" }
+    if auth != "password" && auth != "key" { fail c.fail_with(400, "err.auth_type") }
+
+    let t = Target { name, host, port, user, auth: auth.clone(), sudo_password: filled(body, "sudo_password") }
+    if auth == "key" {
+        t.key_path = filled(body, "key_path")
+        t.key_pass = filled(body, "key_pass")
+    } else {
+        t.password = filled(body, "password")
+    }
+    let cfg = c.cfg.clone()
+    let found = false
+    for i in 0..cfg.ssh_targets.len() {
+        if cfg.ssh_targets[i].name != t.name { continue }
+        // Leere Felder behalten den gespeicherten Wert
+        let old = cfg.ssh_targets[i].clone()
+        disconnect(c.rt, old)
+        if auth == "key" {
+            if t.key_path is .None { t.key_path = old.key_path.clone() }
+            if t.key_pass is .None { t.key_pass = old.key_pass.clone() }
+        } else if t.password is .None {
+            t.password = old.password.clone()
+        }
+        if t.sudo_password is .None { t.sudo_password = old.sudo_password.clone() }
+        if flag_of(body, "clear_sudo") { t.sudo_password = .None }
+        cfg.ssh_targets[i] = t.clone()
+        found = true
+    }
+    if !found { cfg.ssh_targets.push(t.clone()) }
+    c.save(move cfg)?
+    json(SshSaved { ok: true, r#test: handle_target_test(c, t) })
+}
+
+priv fn save_settings(c: Ctx, body: std.json.Value) -> http.Outcome needs { State, std.sys.Process, std.sys.Net, std.sys.Random } fails { Fail } {
+    let bind = text_of(body, "bind_ip").trim().clone()
+    if bind.is_empty() { bind = "0.0.0.0" }
+    if ip_bytes(bind) is .None { fail Fail { status: 400, msg: tr1(c.lang, "err.invalid_bind", "ip", bind) } }
+    let port = number_of(body, "port") ?? fail c.fail_with(400, "err.invalid_port")
+    if !port_allowed(port) { fail Fail { status: 400, msg: tr1(c.lang, "err.port_not_allowed", "port", "$port") } }
+    if port != c.cfg.port && !port_free("0.0.0.0", port) {
+        fail Fail { status: 400, msg: tr1(c.lang, "err.port_busy", "port", "$port") }
+    }
+    let cfg = c.cfg.clone()
+    cfg.bind_ip = bind.clone()
+    cfg.port = port
+    let user = text_of(body, "username").trim().clone()
+    if !user.is_empty() { cfg.username = user }
+    let pass = text_of(body, "password")
+    if !pass.is_empty() {
+        cfg.password_hash = .Some((try hash_password(pass)).ok() ?? fail c.fail_with(500, "err.save_failed"))
+    }
+    let lang = text_of(body, "language")
+    if lang_known(lang) { cfg.language = lang }
+    if body.get_view("allow_delete") is .Some(_) { cfg.allow_delete = flag_of(body, "allow_delete") }
+    let now = cfg.language.clone()
+    let url = own_url(cfg, bind, port)
+    c.save(move cfg)?
+    json(SettingsSaved { ok: true, message: tr(now, "ok.saved_restart"), new_url: url })
+}
+
+priv fn delete_paths(c: Ctx, h: Host, paths: Vec<str>) -> http.Outcome needs { std.sys.Process } fails { Fail } {
+    if !c.cfg.allow_delete { fail c.fail_with(403, "err.delete_disabled") }
+    if paths.is_empty() { fail c.fail_with(400, "err.no_paths") }
+    let results: Vec<Deleted> = []
+    let all = true
+    for raw in paths {
+        let p = c.path(raw)?
+        let why = if p == "/" { "refusing to delete /" } else {
+            let r = run_or_sudo(c.rt, c.lang, h, Job { script: delete_script(p), timeout_s: 600 })?
+            if r.ok() { "" } else if r.code == 17 { tr(c.lang, "err.path_not_found") } else { "${r.err.trim()} " }
+        }
+        if !why.is_empty() { all = false }
+        results.push(Deleted { path: raw.clone(), ok: why.is_empty(), error: why })
+    }
+    json(DeleteResult { ok: all, results })
+}
+
+priv fn download(c: Ctx, meta: http.RequestMeta, h: Host, path: str) -> http.Outcome needs { State, std.sys.Process } fails { Fail } {
+    let name = base_name(path)
+    let q = quote(path)
+    let check = Job { script: "[ -f $q ] || exit 17; [ -r $q ] || exit $NO_WRITE" }
+    let r = run(c.rt, c.lang, h, check)?
+    let sudo = !r.ok() && h.can_sudo()
+    if sudo { r = run(c.rt, c.lang, h, Job { script: check.script.clone(), sudo: true })? }
+    if r.code == 17 { fail c.fail_with(404, "err.file_not_found") }
+    if !r.ok() { fail c.fail_with(403, "err.no_access") }
+    if h is .Local { return send_file(meta, path, false, false, name, "application/octet-stream") }
+    let dir = temp_file(c.rt)
+    if !start_stream(c.rt, h, Job { script: "cat -- $q", sudo }, dir) { fail c.fail_with(500, "err.no_access") }
+    send_file(meta, dir, true, true, name, "application/octet-stream")
+}
+
+/// Ziel eines Uploads aus der Anfrage: Ordner, Zieldatei, Zwischendatei, Gesamtgröße.
+priv struct UploadTo {
+    dir: str
+    dest: str
+    part: str
+    total: u64
+}
+
+priv fn upload_to(c: Ctx, req: http.Request) -> UploadTo fails { Fail } {
+    let dir = c.path(query(req, "path"))?
+    let name = base_name(query(req, "name").replace("\\", "/"))
+    let id = query(req, "id")
+    if !name_ok(name) || !upload_id_ok(id) { fail c.fail_with(400, "err.invalid_name") }
+    let total = std.num.parse_u64(query(req, "total")) ?? fail c.fail_with(400, "err.save_failed")
+    UploadTo { dest: join(dir, name), part: part_path(dir, id), dir, total }
+}
+
+priv fn upload_error(c: Ctx, r: Ran) -> Fail {
+    if r.code == NO_WRITE { return c.fail_with(403, "err.no_write_dir") }
+    if r.code == NO_SPACE { return c.fail_with(507, "err.no_space") }
+    let why = r.err.trim().clone()
+    Fail { status: if r.code == BAD_OFFSET { 409 } else { 400 }, msg: if why.is_empty() { tr(c.lang, "err.save_failed") } else { why } }
+}
+
+/// Beginnt einen Upload oder setzt ihn fort: antwortet mit den schon vorhandenen Bytes.
+priv fn upload_begin(c: Ctx, h: Host, u: UploadTo) -> http.Outcome needs { std.sys.Process } fails { Fail } {
+    c.must(h, "[ -d ${quote(u.dir)} ]", "err.target_dir_invalid")?
+    let r = c.exec(h, upload_begin_script(u.dir, u.dest, u.part, u.total))?
+    if !r.ok() { fail upload_error(c, r) }
+    json(UploadState { have: std.num.parse_u64(r.text().trim()) ?? 0 })
+}
+
+/// Nimmt ein Stück ab `offset` an und stellt die Datei fertig, sobald alles da ist.
+priv fn upload_piece(c: Ctx, h: Host, u: UploadTo, offset: u64, data: [u8]) -> http.Outcome needs { State, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let end = offset.checked_add(data.len()) ?? fail c.fail_with(400, "err.save_failed")
+    if end > u.total { fail c.fail_with(400, "err.save_failed") }
+    let local = temp_file(c.rt)
+    defer remove_quiet(local)
+    write_private(local, data, 384) catch {
+        std.sys.IoError { kind, .. } => fail Fail { status: 500, msg: tr1(c.lang, "err.tmp_write", "err", "$kind") }
+    }
+    let mode = "direct"
+    let r = run(c.rt, c.lang, h, Job { script: upload_append_script(u.dir, u.part, offset, ""), stdin: local.clone(), timeout_s: 1800 })?
+    if r.code == NO_WRITE && h.can_sudo() {
+        // stdin gehört hier dem sudo-Passwort, deshalb kommt das Stück erst nach /tmp
+        mode = "sudo"
+        let staged = "/tmp/${base_name(u.part)}"
+        let q = quote(staged)
+        r = run(c.rt, c.lang, h, Job { script: "umask 077; rm -f -- $q; set -C; cat > $q", stdin: local.clone(), timeout_s: 1800 })?
+        if r.ok() {
+            r = run(c.rt, c.lang, h, Job { script: upload_append_script(u.dir, u.part, offset, staged), sudo: true, timeout_s: 1800 })?
+        }
+        let _ = run(c.rt, c.lang, h, Job { script: "rm -f -- $q" })?
+    }
+    if !r.ok() { fail upload_error(c, r) }
+    if end == u.total {
+        // Kopieren (Symlink, fremder Besitzer) kann bei großen Dateien dauern
+        let script = upload_finish_script(u.part, u.dest, u.total)
+        let done = run(c.rt, c.lang, h, Job { script, sudo: mode == "sudo", timeout_s: 43_200 })?
+        if !done.ok() { fail upload_error(c, done) }
+    }
+    json(Uploaded { ok: true, path: u.dest.clone(), size: end, mode })
+}
+
+priv fn download_zip(c: Ctx, meta: http.RequestMeta, h: Host, paths: Vec<str>) -> http.Outcome needs { State, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
+    if paths.is_empty() { fail c.fail_with(400, "err.no_paths") }
+    let out = zip.Archive.new()
+    let tmp = temp_file(c.rt)
+    defer remove_quiet(tmp)
+    for raw in paths {
+        let p = c.path(raw)?
+        if p == "/" { fail c.fail_with(400, "err.invalid_name") }
+        let r = run_or_sudo(c.rt, c.lang, h, Job { script: tar_script(p), stdout: tmp.clone(), timeout_s: 1800 })?
+        if r.timed_out { fail Fail { status: 400, msg: tr1(c.lang, "err.zip_failed", "err", r.err) } }
+        try {
+            let data = std.sys.Fs.read(tmp)?
+            tar_into_zip(data, mut out)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail Fail { status: 500, msg: tr1(c.lang, "err.zip_failed", "err", "$kind") }
+            _ => fail Fail { status: 400, msg: tr1(c.lang, "err.zip_failed", "err", r.err.trim()) }
+        }
+    }
+    let file = temp_file(c.rt)
+    write_private(file, out.to_bytes(), 384) catch {
+        std.sys.IoError { kind, .. } => fail Fail { status: 500, msg: tr1(c.lang, "err.zip_failed", "err", "$kind") }
+    }
+    let secs = std.sys.Clock.wall().ns / 1_000_000_000
+    send_file(meta, file, true, false, "pcoverlay-$secs.zip", "application/zip")
+}
+
+priv fn edit_file(c: Ctx, h: Host, path: str) -> http.Outcome needs { std.sys.Process } fails { Fail } {
+    let r = c.exec(h, read_script(path))?
+    if !r.ok() { fail Fail { status: 400, msg: r.err.trim().clone() } }
+    if r.out.len() > EDIT_MAX { fail c.fail_with(413, "err.file_too_big") }
+    let text = (try std.text.from_utf8_slice(r.out)).ok() ?? fail c.fail_with(415, "err.not_text")
+    if text.contains("\0") { fail c.fail_with(415, "err.not_text") }
+    // Das Textfeld im Browser macht aus CRLF ein LF; beim Speichern wird zurückgewandelt
+    let crlf = text.contains("\r\n")
+    json(EditFile { path: path.clone(), content: text, size: r.out.len(), crlf })
+}
+
+/// Bearbeitet eine angemeldete Anfrage.
+priv fn dispatch(c: Ctx, meta: http.RequestMeta, req: http.Request) -> http.Outcome needs {
+    State, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock
+} fails { Fail } {
+    let overlay = query(req, "overlay")
+    if overlay.is_empty() { overlay = "local" }
+    match meta.route_id {
+        R_INDEX => {
+            let page = INDEX_HTML.replace("__I18N_JSON__", locale_json(c.lang)).replace("__HTML_LANG__", c.lang)
+            .Reply(http.Response.text(200, page).with_content_type("text/html; charset=utf-8"))
+        }
+        R_OVERLAYS => {
+            let list = [Overlay { name: "local", label: tr(c.lang, "ui.overlay_local"), r#type: "local" }].to_vec()
+            for t in c.cfg.ssh_targets {
+                list.push(Overlay {
+                    name: t.name.clone(), label: "SSH: ${t.name}", r#type: "ssh", host: .Some(t.host.clone()),
+                    port: .Some(t.port), user: .Some(t.user.clone()), has_sudo: t.sudo_password is .Some(_),
+                })
+            }
+            json(Overlays { app: "PC Overlay", language: c.lang.clone(), overlays: list })
+        }
+        R_SYSTEM => {
+            let h = c.host(overlay)?
+            let r = run(c.rt, c.lang, h, Job { script: SYSTEM_SCRIPT, timeout_s: 15 })?
+            if !r.ok() && r.out.is_empty() { fail Fail { status: 502, msg: r.err.clone() } }
+            let s = parse_system(overlay, r.text(), c.cfg.visible_disks.lookup(overlay))
+            s.has_sudo = h.can_sudo()
+            s.bind_ip = c.cfg.bind_ip.clone()
+            s.port = c.cfg.port
+            json(s)
+        }
+        R_DISKS_GET => json(Visibility { ok: true, visible: c.cfg.visible_disks.lookup(overlay) })
+        R_DISKS_SET => {
+            let _ = c.host(overlay)?
+            let body = body_of(req)?
+            let cfg = c.cfg.clone()
+            let auto = text_of(body, "mode") != "custom"
+            let mounts = list_of(body, "mounts")
+            let _ = cfg.visible_disks.remove(overlay)
+            if !auto { cfg.visible_disks.insert(overlay.clone(), mounts.clone()) }
+            c.save(move cfg)?
+            json(Visibility { ok: true, visible: if auto { .None } else { .Some(mounts) } })
+        }
+        R_PROCS => json(parse_procs(run(c.rt, c.lang, c.host(overlay)?, Job { script: PROCS_SCRIPT })?.text()))
+        R_KILL => {
+            // 0 und negative Werte träfen ganze Prozessgruppen
+            let pid = std.num.parse_u64(param(req, 0)) ?? 0
+            if pid == 0 { fail Fail { status: 400, msg: "invalid PID" } }
+            c.must(c.host(overlay)?, "kill $pid", "ui.error")?
+            json(Done {})
+        }
+        R_UNITS => json(parse_units(run(c.rt, c.lang, c.host(overlay)?, Job { script: UNITS_SCRIPT })?.text()))
+        R_UNIT_ACT => {
+            let h = c.host(overlay)?
+            let unit = param(req, 0)
+            let action = param(req, 1)
+            if !(action == "start" || action == "stop" || action == "restart" || action == "reload") { fail c.fail_with(400, "err.invalid_action") }
+            if !unit_ok(unit) { fail c.fail_with(400, "err.invalid_service") }
+            let r = run_or_sudo(c.rt, c.lang, h, Job { script: "systemctl $action -- ${quote(unit)}", timeout_s: 60 })?
+            json(ShellResult { returncode: r.code, stdout: r.text(), stderr: r.err.clone() })
+        }
+        R_UNIT_LOGS => {
+            let h = c.host(overlay)?
+            let unit = param(req, 0)
+            if !unit_ok(unit) { fail c.fail_with(400, "err.invalid_service") }
+            let lines = std.num.clamp(std.num.parse_u64(query(req, "lines")) ?? 200, 1, 5000)
+            let r = run(c.rt, c.lang, h, Job { script: "journalctl -u ${quote(unit)} -n $lines --no-pager" })?
+            json(Logs { output: if r.out.is_empty() { r.err.clone() } else { r.text() } })
+        }
+        R_SHELL => {
+            let h = c.host(overlay)?
+            let body = body_of(req)?
+            let cmd = text_of(body, "cmd").trim().clone()
+            if cmd.is_empty() { fail c.fail_with(400, "err.no_cmd") }
+            if !shell_allowed(cmd, c.cfg.shell_whitelist) { fail c.fail_with(403, "err.cmd_not_allowed") }
+            let q = quote(cmd)
+            let script = "if command -v bash >/dev/null 2>&1; then exec bash -c $q; else exec sh -c $q; fi"
+            let r = run(c.rt, c.lang, h, Job { script, sudo: flag_of(body, "sudo"), timeout_s: 60 })?
+            json(ShellResult { returncode: r.code, stdout: r.text(), stderr: r.err.clone() })
+        }
+        R_FILES => {
+            let p = c.path(query(req, "path"))?
+            let r = c.exec(c.host(overlay)?, list_script(p))?
+            if !r.ok() && r.out.is_empty() { fail Fail { status: 400, msg: r.err.trim().clone() } }
+            json(parse_listing(p, r.text()))
+        }
+        R_EDIT => edit_file(c, c.host(overlay)?, c.path(query(req, "path"))?)?
+        R_SAVE => {
+            let h = c.host(overlay)?
+            let body = body_of(req)?
+            let p = c.path(text_of(body, "path"))?
+            let content = text_of(body, "content").replace("\r\n", "\n")
+            if flag_of(body, "crlf") { content = content.replace("\n", "\r\n") }
+            let _ = put_file(c, h, content, p)?
+            json(Done {})
+        }
+        R_DOWNLOAD => download(c, meta, c.host(overlay)?, c.path(query(req, "path"))?)?
+        R_ZIP => download_zip(c, meta, c.host(overlay)?, list_of(body_of(req)?, "paths"))?
+        R_UPLOAD_BEGIN => upload_begin(c, c.host(overlay)?, upload_to(c, req)?)?
+        R_UPLOAD => {
+            let offset = std.num.parse_u64(query(req, "offset")) ?? fail c.fail_with(400, "err.save_failed")
+            upload_piece(c, c.host(overlay)?, upload_to(c, req)?, offset, req.body_bytes())?
+        }
+        R_DELETE => delete_paths(c, c.host(overlay)?, list_of(body_of(req)?, "paths"))?
+        R_RENAME => {
+            let h = c.host(overlay)?
+            let body = body_of(req)?
+            let p = c.path(text_of(body, "path"))?
+            let name = text_of(body, "new_name")
+            if !name_ok(name) || p == "/" { fail c.fail_with(400, "err.invalid_name") }
+            let dest = join(parent_of(p), name)
+            let r = c.exec(h, rename_script(p, dest))?
+            if r.code == 17 { fail c.fail_with(400, "err.dst_exists") }
+            if !r.ok() { fail Fail { status: 400, msg: r.err.trim().clone() } }
+            json(Done {})
+        }
+        R_MKDIR => {
+            let h = c.host(overlay)?
+            let body = body_of(req)?
+            let name = text_of(body, "name")
+            if !name_ok(name) { fail c.fail_with(400, "err.invalid_name") }
+            let dest = join(c.path(text_of(body, "path"))?, name)
+            c.must(h, "mkdir -- ${quote(dest)}", "err.mkdir_failed")?
+            json(Done {})
+        }
+        R_CHMOD => {
+            let h = c.host(overlay)?
+            let body = body_of(req)?
+            let mode = text_of(body, "mode").trim().clone()
+            if !mode_ok(mode) { fail c.fail_with(400, "err.mode_octal") }
+            c.must(h, "chmod $mode -- ${quote(c.path(text_of(body, "path"))?)}", "err.chmod_failed")?
+            json(Done {})
+        }
+        R_CHOWN => {
+            let h = c.host(overlay)?
+            let body = body_of(req)?
+            let owner = text_of(body, "owner").trim().clone()
+            if !owner_ok(owner) { fail c.fail_with(400, "err.invalid_owner") }
+            c.must(h, "chown $owner -- ${quote(c.path(text_of(body, "path"))?)}", "err.chown_failed")?
+            json(Done {})
+        }
+        R_SSH_LIST => json(c.cfg.ssh_targets)
+        R_SSH_ADD => save_target(c, body_of(req)?)?
+        R_SSH_DEL => {
+            let name = param(req, 0)
+            if !(c.host(name)? is .Remote(_)) { fail c.fail_with(404, "err.not_found") }
+            let cfg = c.cfg.clone()
+            for t in c.cfg.ssh_targets {
+                if t.name == name { disconnect(c.rt, t) }
+            }
+            cfg.ssh_targets.retain { t => t.name != name }
+            let _ = cfg.visible_disks.remove(name)
+            c.save(move cfg)?
+            json(Done {})
+        }
+        R_SSH_TEST => {
+            let h = c.host(param(req, 0))?
+            let .Remote(t) = h else { fail c.fail_with(404, "err.not_found") }
+            json(handle_target_test(c, t))
+        }
+        R_SSH_SUDO => {
+            let name = param(req, 0)
+            let pass = text_of(body_of(req)?, "password")
+            if pass.is_empty() { fail c.fail_with(400, "err.password_empty") }
+            if !(c.host(name)? is .Remote(_)) { fail c.fail_with(404, "err.not_found") }
+            let cfg = c.cfg.clone()
+            let changed: Option<Target> = .None
+            for i in 0..cfg.ssh_targets.len() {
+                if cfg.ssh_targets[i].name == name {
+                    disconnect(c.rt, cfg.ssh_targets[i])
+                    cfg.ssh_targets[i].sudo_password = .Some(pass.clone())
+                    changed = .Some(cfg.ssh_targets[i].clone())
+                }
+            }
+            c.save(move cfg)?
+            let t = changed.clone() ?? fail c.fail_with(404, "err.not_found")
+            let r = run(c.rt, c.lang, .Remote(t), Job { script: "true", sudo: true, timeout_s: 15 })?
+            json(if r.ok() { Message { ok: true, message: tr(c.lang, "ok.sudo_works") } }
+                else { Message { ok: false, message: tr1(c.lang, "ok.sudo_failed", "err", r.err.trim()) } })
+        }
+        R_SET_GET => json(Settings {
+            bind_ip: c.cfg.bind_ip.clone(), port: c.cfg.port, username: c.cfg.username.clone(),
+            language: c.lang.clone(), available_ips: addresses(), allow_delete: c.cfg.allow_delete,
+        })
+        R_SET_PORT => {
+            let port = number_of(body_of(req)?, "port") ?? 0
+            let key = if port < 1024 || port > 65535 { "err.port_out_of_range" }
+                else if port_reserved(port) { "err.port_reserved" }
+                else if port != c.cfg.port && !port_free("0.0.0.0", port) { "err.port_busy" }
+                else { "ok.port_free" }
+            json(Reason { ok: key == "ok.port_free", reason: tr1(c.lang, key, "port", "$port") })
+        }
+        R_SET => save_settings(c, body_of(req)?)?
+        _ => fail Fail { status: 404, msg: "Not Found" }
+    }
+}
+
+// ---------- Anbindung an den HTTP-Server ----------
+
+/// Läuft auf den Worker-Threads, damit langsame Befehle den Server nicht anhalten.
+pub layer Worker: http.WorkerHandler needs {
+    State, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock
+} {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let snap = State.snapshot()
+        let c = Ctx { rt: State.runtime(), lang: snap.config.language.clone(), version: snap.version, cfg: snap.config.clone() }
+        dispatch(c, meta, req) catch { Fail { status, msg } => .Reply(error_reply(status, msg)) }
+    }
+}
+
+/// Dateiname des Stücks `n`, wie `split -a 8 -d` ihn vergibt.
+pub fn piece_path(dir: str, n: u64) -> str {
+    let digits = "$n"
+    let zeros = "00000000"
+    "$dir/${zeros[std.num.min(digits.len(), 8)..]}$digits"
+}
+
+/// Hängt bis zu `PULL_CHUNK` Bytes ab `at` an `out` an; 0 am Dateiende.
+priv fn read_some(path: str, at: u64, mut out: std.bytes.Bytes) -> Option<u64> needs { std.sys.Fs } {
+    (try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
+        let left = if size > at { size - at } else { 0 }
+        if left == 0 { 0 } else { std.sys.Fs.read_at(fd, at, std.num.min(left, PULL_CHUNK), mut out)? }
+    }).ok()
+}
+
+pub layer Web: http.Exchange needs { State, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let small = http.BodyPlan.Worker { max_bytes: .Some(MAX_BODY) }
+        b.add_with_plan(.Get, "/", R_INDEX, small)?
+        b.add_with_plan(.Get, "/api/overlays", R_OVERLAYS, small)?
+        b.add_with_plan(.Get, "/api/system", R_SYSTEM, small)?
+        b.add_with_plan(.Get, "/api/disks/visibility", R_DISKS_GET, small)?
+        b.add_with_plan(.Post, "/api/disks/visibility", R_DISKS_SET, small)?
+        b.add_with_plan(.Get, "/api/processes", R_PROCS, small)?
+        b.add_with_plan(.Post, "/api/processes/{pid}/kill", R_KILL, small)?
+        b.add_with_plan(.Get, "/api/services", R_UNITS, small)?
+        b.add_with_plan(.Get, "/api/services/{name}/logs", R_UNIT_LOGS, small)?
+        b.add_with_plan(.Post, "/api/services/{name}/{action}", R_UNIT_ACT, small)?
+        b.add_with_plan(.Post, "/api/shell", R_SHELL, small)?
+        b.add_with_plan(.Get, "/api/files", R_FILES, small)?
+        b.add_with_plan(.Get, "/api/files/edit", R_EDIT, small)?
+        b.add_with_plan(.Post, "/api/files/save", R_SAVE, small)?
+        b.add_with_plan(.Get, "/api/files/download", R_DOWNLOAD, small)?
+        b.add_with_plan(.Post, "/api/files/download_zip", R_ZIP, small)?
+        b.add_with_plan(.Get, "/api/files/upload", R_UPLOAD_BEGIN, small)?
+        b.add_with_plan(.Post, "/api/files/upload", R_UPLOAD, small)?
+        b.add_with_plan(.Post, "/api/files/delete", R_DELETE, small)?
+        b.add_with_plan(.Post, "/api/files/rename", R_RENAME, small)?
+        b.add_with_plan(.Post, "/api/files/mkdir", R_MKDIR, small)?
+        b.add_with_plan(.Post, "/api/files/chmod", R_CHMOD, small)?
+        b.add_with_plan(.Post, "/api/files/chown", R_CHOWN, small)?
+        b.add_with_plan(.Get, "/api/ssh_targets", R_SSH_LIST, small)?
+        b.add_with_plan(.Post, "/api/ssh_targets", R_SSH_ADD, small)?
+        b.add_with_plan(.Delete, "/api/ssh_targets/{name}", R_SSH_DEL, small)?
+        b.add_with_plan(.Post, "/api/ssh_targets/{name}/test", R_SSH_TEST, small)?
+        b.add_with_plan(.Post, "/api/ssh_targets/{name}/sudo_password", R_SSH_SUDO, small)?
+        b.add_with_plan(.Get, "/api/settings", R_SET_GET, small)?
+        b.add_with_plan(.Post, "/api/settings/check_port", R_SET_PORT, small)?
+        b.add_with_plan(.Post, "/api/settings", R_SET, small)?
+    }
+
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if refuse(req) is .Some(answer) { .Reply(answer.clone()) } else { .Proceed }
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        // Nur Anfragen ohne passende Route kommen hier an
+        if refuse(req) is .Some(answer) { return .Reply(answer.clone()) }
+        .Reply(http.unmatched_response(req) ?? error_reply(404, "Not Found"))
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        for (name, value) in [("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY")] {
+            if (try head.clone().with_header(name, value)) is .Ok(next) { head = next.clone() }
+        }
+    }
+
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let conn = meta.conn_id.raw()
+        let t = State.progress(conn) ?? return .Abort
+        if !t.pieces {
+            let got = read_some(t.path, t.at, mut out) ?? return .Abort
+            if got == 0 { return .Done }
+            t.at += got
+            State.advance(conn, t)
+            return .More
+        }
+        let file = piece_path(t.path, t.piece)
+        if !(std.sys.Fs.exists(file) ?? false) {
+            // Erst "done" lesen, dann noch einmal nachsehen: das letzte Stück kann gerade gekommen sein
+            let code = (try std.sys.Fs.read_text("${t.path}/done")).ok() ?? return .Wait
+            if std.sys.Fs.exists(file) ?? false { return .More }
+            return if code.trim() == "0" { .Done } else { .Abort }
+        }
+        let got = read_some(file, t.at, mut out) ?? return .Abort
+        t.at += got
+        if got < PULL_CHUNK {
+            remove_quiet(file)
+            t.piece += 1
+            t.at = 0
+        }
+        State.advance(conn, t)
+        .More
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if State.end(meta.conn_id.raw()) is .Some(t) && t.temp {
+            if t.pieces { std.sys.Fs.remove_tree(t.path) ?? () } else { remove_quiet(t.path) }
+        }
+    }
+}
+
+test "Anfragen fremder Webseiten werden erkannt" {
+    assert !cross_site(.None, .None, "a:1")
+    assert !cross_site(.None, .Some("http://A:1"), "a:1")
+    assert cross_site(.None, .Some("http://evil"), "a:1")
+    assert cross_site(.None, .Some("null"), "a:1")
+    assert cross_site(.Some("same-site"), .Some("http://a:1"), "a:1")
+    assert !cross_site(.Some("same-origin"), .Some("https://x"), "a:1")
+}
+
+test "Stücknamen wie von split" {
+    assert piece_path("/d", 0) == "/d/00000000" && piece_path("/d", 65536) == "/d/00065536"
+}

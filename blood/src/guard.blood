@@ -1,0 +1,85 @@
+/// Lässt nur Verbindungen aus erlaubten Netzen zu, noch bevor ein Byte gelesen wird.
+namespace pcoverlay
+
+@repr(C)
+@derive(Copy)
+priv struct PeerAddr { bytes: [u8; 28] }
+
+shareable extern service PeerSys {
+    fn getpeername(fd: i32, mut addr: PeerAddr, mut len: u32) -> i32 fails { std.os.Errno } = "getpeername"
+}
+
+/// Adresse als 16 Bytes; IPv4 als ::ffff:a.b.c.d.
+priv fn mapped(v4: [u8]) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    out[10] = 255
+    out[11] = 255
+    for i in 0..4 { out[12 + i] = v4[i] }
+    out
+}
+
+pub fn ip_bytes(text: str) -> Option<[u8; 16]> {
+    let ip = (try std.sys.IpAddr.parse_bytes(text)).ok() ?? return .None
+    match ip {
+        .V4(a) => .Some(mapped(a.octets()))
+        .V6(a) => .Some(a.octets())
+    }
+}
+
+/// Ob `ip` im Netz `cidr` (z. B. 10.0.0.0/8) liegt.
+pub fn in_network(ip: [u8; 16], cidr: str) -> bool {
+    let parts = cidr.split("/")
+    let net = ip_bytes(parts[0]) ?? return false
+    let is_v4 = !parts[0].contains(":")
+    let full: u64 = if is_v4 { 32 } else { 128 }
+    let bits = if parts.len() > 1 { std.num.parse_u64(parts[1]) ?? return false } else { full }
+    if bits > full { return false }
+    let want = if is_v4 { bits + 96 } else { bits }
+    for i in 0u64..want {
+        let shift: u64 = 7 - i % 8
+        if (ip[i / 8].to_u64() >> shift) % 2 != (net[i / 8].to_u64() >> shift) % 2 { return false }
+    }
+    true
+}
+
+pub fn ip_allowed(ip: [u8; 16], networks: Vec<str>) -> bool {
+    for n in networks {
+        if in_network(ip, n) { return true }
+    }
+    false
+}
+
+priv fn peer_ip(fd: i32) -> Option<[u8; 16]> needs { PeerSys } {
+    let addr = PeerAddr { bytes: [0; 28] }
+    let len: u32 = 28
+    let _ = (try PeerSys.getpeername(fd, mut addr, mut len)).ok() ?? return .None
+    let family = addr.bytes[0]
+    if family == 2 { return .Some(mapped(addr.bytes[4..8])) }
+    if family != 10 { return .None }
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 { out[i] = addr.bytes[8 + i] }
+    .Some(out)
+}
+
+/// Schließt Verbindungen fremder Netze direkt nach dem Annehmen. `native_fd` bleibt leer, damit
+/// der Server jede Verbindung über `accept_nonblocking` annimmt und nicht über io_uring.
+pub layer LanOnly: std.sys.Net needs { std.sys.Net, PeerSys, State } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        loop {
+            let fd = std.sys.Net.accept_nonblocking(listener)?
+            let networks = State.snapshot().config.allowed_networks
+            if peer_ip(fd.borrow().raw_fd()) is .Some(ip) && ip_allowed(ip, networks) { return move fd }
+            std.sys.Net.close(move fd) ?? ()
+        }
+    }
+    ..
+}
+
+test "Netze" {
+    let ok: fn(str) -> bool = { ip => ip_allowed(ip_bytes(ip) ?? [0; 16], [
+        "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "::1/128",
+    ]) }
+    assert ok("10.1.2.3") && ok("172.31.0.1") && ok("::1") && ok("fd12::1")
+    assert !ok("172.32.0.1") && !ok("8.8.8.8") && !ok("2001:db8::1") && !ok("Unsinn")
+}

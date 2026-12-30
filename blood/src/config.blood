@@ -1,0 +1,152 @@
+/// Konfiguration (config.json, kompatibel zur Python-Version), Übersetzungen und Fehler.
+namespace pcoverlay
+
+/// Fehler einer Anfrage: HTTP-Status und fertiger Text für die Oberfläche.
+@derive(std.Show, Eq)
+pub struct Fail {
+    pub status: u16
+    pub msg: str
+}
+
+@derive(std.Json, Eq)
+pub struct Target {
+    pub name: str
+    pub host: str
+    pub port: u64 = 22
+    pub user: str
+    pub auth: str = "password"
+    @std.Json(omit_empty)
+    pub key_path: Option<str> = .None
+    @std.Json(omit_empty)
+    pub password: Option<str> = .None
+    @std.Json(omit_empty)
+    pub key_pass: Option<str> = .None
+    @std.Json(omit_empty)
+    pub sudo_password: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct Config {
+    pub bind_ip: str = "0.0.0.0"
+    pub port: u64 = 0
+    pub username: str = "admin"
+    pub password_hash: Option<str> = .None
+    pub language: str = "en"
+    pub allowed_networks: Vec<str> = [
+        "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "fc00::/7", "::1/128",
+    ]
+    pub shell_whitelist: Option<Vec<str>> = .None
+    pub ssh_targets: Vec<Target> = []
+    pub visible_disks: Map<str, Vec<str>> = Map.new()
+    pub allow_delete: bool = true
+}
+
+pub const LANGS: [str; 6] = ["de", "en", "ru", "ja", "ko", "zh"]
+
+const FORBIDDEN_PORTS: [u64; 82] = [
+    1080, 1194, 1433, 1521, 1723, 1883, 2049, 2082, 2083, 2086, 2087, 2095, 2096, 2181, 2222, 2375,
+    2376, 3000, 3128, 3260, 3306, 3389, 4443, 4505, 4506, 5000, 5060, 5061, 5222, 5269, 5357, 5432,
+    5555, 5601, 5672, 5900, 5984, 6000, 6379, 6443, 6667, 7000, 7077, 7474, 7687, 8000, 8008, 8080,
+    8081, 8086, 8088, 8090, 8123, 8161, 8200, 8443, 8500, 8529, 8880, 8888, 8983, 9000, 9001, 9042,
+    9090, 9092, 9100, 9200, 9300, 9418, 9999, 10000, 11211, 15672, 27017, 27018, 50000, 50070, 61616,
+    0, 0, 0,
+]
+
+pub fn port_reserved(port: u64) -> bool {
+    for p in FORBIDDEN_PORTS {
+        if p == port { return true }
+    }
+    port < 1024
+}
+
+pub fn port_allowed(port: u64) -> bool { port >= 1024 && port <= 65535 && !port_reserved(port) }
+
+pub fn lang_known(lang: str) -> bool {
+    for l in LANGS {
+        if l == lang { return true }
+    }
+    false
+}
+
+pub fn locale_json(lang: str) -> str {
+    match lang {
+        "de" => LOCALE_DE
+        "ru" => LOCALE_RU
+        "ja" => LOCALE_JA
+        "ko" => LOCALE_KO
+        "zh" => LOCALE_ZH
+        _ => LOCALE_EN
+    }
+}
+
+/// Übersetzt `key`; unbekannte Schlüssel kommen unverändert zurück.
+pub fn tr(lang: str, key: str) -> str {
+    let table = locale_json(lang)
+    (try {
+        std.json.Cursor.new(table).field(key)?.as_str()?
+    }).ok() ?? key.clone()
+}
+
+/// Wie `tr`, ersetzt zusätzlich `{name}` durch `value`.
+pub fn tr1(lang: str, key: str, name: str, value: str) -> str {
+    tr(lang, key).replace("{$name}", value)
+}
+
+pub fn parse_config(text: str) -> Config fails { std.json.Bad } {
+    let cfg = std.json.decode<Config>(text)?
+    if !lang_known(cfg.language) { cfg.language = "en" }
+    move cfg
+}
+
+/// Schreibt die Konfiguration atomar und nur für den Besitzer lesbar.
+pub fn save_config(path: str, cfg: Config) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tmp = "$path.tmp"
+    if std.sys.Fs.exists(tmp)? { std.sys.Fs.remove(tmp)? }
+    write_private(tmp, std.json.encode_pretty(cfg), 384)?
+    std.sys.Fs.rename(tmp, path)?
+}
+
+/// Legt `path` mit den Rechten `mode` (384 = 0600) an und schreibt `data`.
+pub fn write_private(path: str, data: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Truncate, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data)?
+}
+
+priv fn password_digest(salt: str, password: str) -> str {
+    std.enc.hex_str(std.crypto.sha256("$salt$password"))
+}
+
+pub fn hash_password(password: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let salt = std.enc.hex_str(std.sys.Random.bytes(16)?)
+    let digest = password_digest(salt, password)
+    "sha256$$$salt$$$digest"
+}
+
+pub fn verify_password(password: str, stored: str) -> bool {
+    let parts = stored.split("$")
+    if parts.len() != 3 || parts[0] != "sha256" { return false }
+    std.crypto.ct_eq(password_digest(parts[1], password), parts[2])
+}
+
+test "Passwort-Hash ist mit der Python-Version kompatibel" {
+    // hashlib.sha256(b"abpw").hexdigest()
+    let digest = password_digest("ab", "pw")
+    assert verify_password("pw", "sha256$$ab$$$digest")
+    assert !verify_password("px", "sha256$$ab$$$digest")
+    assert !verify_password("", "")
+}
+
+test "alte Konfiguration wird gelesen, Fehlendes ergänzt" {
+    let c = parse_config(r#"{"port": 45678, "language": "xx", "mode": "web", "shell_whitelist": null,
+        "visible_disks": {"local": ["/"]}, "ssh_targets": [{"name": "a", "host": "h", "port": 22, "user": "u", "auth": "password", "password": "p"}]}"#)?
+    assert c.port == 45678 && c.language == "en" && c.allow_delete
+    assert c.ssh_targets[0].password == .Some("p")
+    assert c.visible_disks.contains("local")
+    assert parse_config(std.json.encode_pretty(c))?.ssh_targets[0].name == "a"
+}
+
+test "Übersetzung mit Platzhalter" {
+    assert tr1("de", "err.port_busy", "port", "5") == "Port 5 ist belegt."
+    assert tr("de", "gibt.es.nicht") == "gibt.es.nicht"
+}

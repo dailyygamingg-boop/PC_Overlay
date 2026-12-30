@@ -1,0 +1,20 @@
+/// PC Overlay: Web-Oberfläche zum Verwalten von Linux-Rechnern, lokal und per SSH.
+Package {
+    name: "pcoverlay"
+    version: "0.1.0"
+    src: "src"
+    entry: "pcoverlay.main"
+    toolchain: "0.0.26"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tar", source: .Blood, caps: [] }
+        Dep { name: "zip", source: .Blood, caps: [] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    // Nur für getpeername (Zugriff auf erlaubte Netze beschränken)
+    ffi: Ffi { symbols: ["getpeername"] }
+}
