@@ -40,6 +40,8 @@ pub fn Ran.ok(r: Ran) -> bool { r.code == 0 }
 pub fn Ran.text(r: Ran) -> str { std.text.from_utf8_lossy(r.out) }
 
 const MAX_OUTPUT: u64 = 67_108_864
+const STREAM_PART: u64 = 4_194_304
+const STREAM_AHEAD: u64 = 16
 const CONNECT_MARK: str = "pcoverlay-connect-failed"
 
 /// Quotet `s` als ein Wort für die POSIX-Shell.
@@ -108,8 +110,8 @@ priv fn remote_line(rt: Runtime, t: Target, job: Job) -> str {
     out
 }
 
-/// Führt `job` aus. Ein nicht erreichbares SSH-Ziel ist ein `Fail` mit Status 502.
-pub fn run(rt: Runtime, lang: str, h: Host, job: Job) -> Ran needs { std.sys.Process } fails { Fail } {
+/// Befehlszeile für `job` samt Umgebung (mit den Zugangsdaten für ssh und sudo).
+priv fn prepare(rt: Runtime, h: Host, job: Job) -> (str, Vec<str>) {
     let env = rt.env.clone()
     let line = match h {
         .Local => local_line(rt, job)
@@ -122,6 +124,29 @@ pub fn run(rt: Runtime, lang: str, h: Host, job: Job) -> Ran needs { std.sys.Pro
             remote_line(rt, t, job)
         }
     }
+    (line, env)
+}
+
+/// Startet `job` im Hintergrund und legt stdout stückweise als `dir/00000000`, `dir/00000001`, …
+/// ab. Es liegen höchstens etwa `STREAM_AHEAD` Stücke gleichzeitig dort; der Leser löscht sie.
+/// Am Ende entsteht `dir/done` mit dem Exit-Code. Wird `dir` gelöscht, bricht der Befehl ab.
+pub fn start_stream(rt: Runtime, h: Host, job: Job, dir: str) -> bool needs { std.sys.Process } {
+    let (line, env) = prepare(rt, h, job)
+    let d = quote(dir)
+    let filter = quote("while [ \"$$(ls $d 2>/dev/null | wc -l)\" -gt $STREAM_AHEAD ]; do sleep 0.05; done; cat >\"$$FILE.tmp\" && mv \"$$FILE.tmp\" \"$$FILE\"")
+    let body = quote("{ { $line\n} </dev/null; echo $$? >$d.rc; } | SHELL=/bin/sh split -b $STREAM_PART -a 8 -d --filter=$filter - $d/; mv $d.rc $d/done || rm -f $d.rc")
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "umask 077; mkdir $d && { setsid sh -c $body </dev/null >/dev/null 2>&1 & }")
+    cmd.env = .Some(move env)
+    cmd.timeout_ns = 10_000_000_000
+    let got = (try std.sys.run_bytes(cmd, 1024)).ok() ?? return false
+    got.status is .Code(0)
+}
+
+/// Führt `job` aus. Ein nicht erreichbares SSH-Ziel ist ein `Fail` mit Status 502.
+pub fn run(rt: Runtime, lang: str, h: Host, job: Job) -> Ran needs { std.sys.Process } fails { Fail } {
+    let (line, env) = prepare(rt, h, job)
     let input = if job.stdin.is_empty() { "/dev/null" } else { quote(job.stdin) }
     // Klammern: die Umleitungen gelten für die ganze Zeile. Eine Pipe für das sudo-Passwort geht vor.
     let full = "{ $line\n} <$input"

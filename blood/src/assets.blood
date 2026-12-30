@@ -421,7 +421,7 @@ const apiRaw = async (url, opts={}) => {
   const r = await fetch(url, {credentials:'include', ...opts});
   const txt = await r.text();
   let data; try { data = JSON.parse(txt); } catch { data = {raw: txt}; }
-  if (!r.ok) throw new Error(errText(data, r.statusText));
+  if (!r.ok) { const e = new Error(errText(data, r.statusText)); e.status = r.status; throw e; }
   return data;
 };
 const fmtBytes = b => {
@@ -1060,22 +1060,55 @@ function upUpdateTotal(doneCount, totalCount, pct){
   $('uploadTotalBar').firstElementChild.style.width = pct.toFixed(2) + '%';
   if (pct >= 100) $('uploadTotalBar').classList.add('done');
 }
-function uploadSingle(file, targetDir, overlay, onProgress){
+// Dateien gehen in Stücken an den Server, so ist die Größe nicht durch den Speicher begrenzt.
+const UPLOAD_PIECE = 8 * 1024 * 1024;
+// Gleiche Datei = gleiche Kennung: ein abgebrochener Upload wird beim nächsten Versuch fortgesetzt.
+function uploadId(file){
+  const s = file.name + '|' + file.size + '|' + file.lastModified;
+  let a = 0x811c9dc5, b = 0x1b873593;
+  for (let i = 0; i < s.length; i++){
+    a = Math.imul(a ^ s.charCodeAt(i), 0x01000193);
+    b = Math.imul(b ^ s.charCodeAt(i), 0x5bd1e995); b ^= b >>> 13;
+  }
+  return [a, b].map(x => (x >>> 0).toString(16).padStart(8, '0')).join('');
+}
+function sendPiece(url, blob, onProgress){
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.upload.onprogress = (ev) => { if (ev.lengthComputable) onProgress(ev.loaded, ev.total, null); };
-    xhr.upload.onload = () => { onProgress(file.size, file.size, t("ui.upload_processing")); };
+    const fail = (msg, status) => { const e = new Error(msg); e.status = status; reject(e); };
+    xhr.upload.onprogress = (ev) => onProgress(ev.loaded);
     xhr.onload = () => {
       let data; try { data = JSON.parse(xhr.responseText); } catch { data = {raw: xhr.responseText}; }
       if (xhr.status >= 200 && xhr.status < 300) resolve(data);
-      else reject(new Error(errText(data, 'HTTP ' + xhr.status)));
+      else fail(errText(data, 'HTTP ' + xhr.status), xhr.status);
     };
-    xhr.onerror = () => reject(new Error('network error'));
-    xhr.open('POST', '/api/files/upload?path=' + encodeURIComponent(targetDir) +
-      '&name=' + encodeURIComponent(file.name) + '&overlay=' + encodeURIComponent(overlay), true);
+    xhr.onerror = () => fail('network error', 0);
+    xhr.open('POST', url, true);
     xhr.withCredentials = true;
-    xhr.send(file);
+    xhr.send(blob);
   });
+}
+async function uploadSingle(file, targetDir, overlay, onProgress){
+  const url = '/api/files/upload?path=' + encodeURIComponent(targetDir) + '&name=' + encodeURIComponent(file.name) +
+    '&overlay=' + encodeURIComponent(overlay) + '&total=' + file.size + '&id=' + uploadId(file);
+  let at = 0, tries = 0, synced = false;
+  for (;;){
+    try {
+      if (!synced){ at = Math.min((await apiRaw(url)).have, file.size); synced = true; }
+      const end = Math.min(at + UPLOAD_PIECE, file.size);
+      const last = end === file.size;
+      const res = await sendPiece(url + '&offset=' + at, file.slice(at, end), sent =>
+        onProgress(Math.min(at + sent, end), file.size, last && at + sent >= end ? t("ui.upload_processing") : null));
+      at = end; tries = 0;
+      onProgress(at, file.size, null);
+      if (last) return res;
+    } catch(e){
+      // Eindeutige Ablehnungen nicht wiederholen, Netz- und Serverfehler schon
+      if ((e.status >= 400 && e.status < 500 && e.status !== 409) || e.status === 507 || ++tries > 8) throw e;
+      synced = false;
+      await new Promise(r => setTimeout(r, Math.min(1000 * 2 ** (tries - 1), 30000)));
+    }
+  }
 }
 async function uploadFiles(files){
   if (!files || files.length === 0) return;
@@ -1318,6 +1351,7 @@ async function saveSettings(){
 "##
 
 pub const LOCALE_DE: str = r#"{
+ "err.no_space": "Nicht genug freier Speicherplatz im Zielordner.",
  "setup.title": "PC Overlay - Ersteinrichtung",
  "setup.config_path": "Konfig wird gespeichert in:",
  "setup.available_ips": "Verfügbare IPs:",
@@ -1594,6 +1628,7 @@ pub const LOCALE_DE: str = r#"{
 }"#
 
 pub const LOCALE_EN: str = r#"{
+ "err.no_space": "Not enough free space in the target folder.",
  "setup.title": "PC Overlay - Initial setup",
  "setup.config_path": "Config will be saved to:",
  "setup.available_ips": "Available IPs:",
@@ -1870,6 +1905,7 @@ pub const LOCALE_EN: str = r#"{
 }"#
 
 pub const LOCALE_RU: str = r#"{
+ "err.no_space": "Недостаточно свободного места в целевой папке.",
  "setup.title": "PC Overlay - Первичная настройка",
  "setup.config_path": "Конфигурация будет сохранена в:",
  "setup.available_ips": "Доступные IP-адреса:",
@@ -2146,6 +2182,7 @@ pub const LOCALE_RU: str = r#"{
 }"#
 
 pub const LOCALE_JA: str = r#"{
+ "err.no_space": "保存先フォルダーの空き容量が不足しています。",
  "setup.title": "PC Overlay - 初期設定",
  "setup.config_path": "設定の保存先:",
  "setup.available_ips": "利用可能な IP:",
@@ -2422,6 +2459,7 @@ pub const LOCALE_JA: str = r#"{
 }"#
 
 pub const LOCALE_KO: str = r#"{
+ "err.no_space": "대상 폴더의 여유 공간이 부족합니다.",
  "setup.title": "PC Overlay - 초기 설정",
  "setup.config_path": "설정이 저장될 위치:",
  "setup.available_ips": "사용 가능한 IP:",
@@ -2698,6 +2736,7 @@ pub const LOCALE_KO: str = r#"{
 }"#
 
 pub const LOCALE_ZH: str = r#"{
+ "err.no_space": "目标文件夹可用空间不足。",
  "setup.title": "PC Overlay - 初始设置",
  "setup.config_path": "配置将保存到：",
  "setup.available_ips": "可用 IP：",

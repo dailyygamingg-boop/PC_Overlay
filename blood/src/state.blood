@@ -10,8 +10,12 @@ pub struct Snapshot {
 /// Eine laufende Übertragung an den Browser.
 pub struct Transfer {
     pub path: str
+    /// Nach der Übertragung löschen.
     pub temp: bool
     pub at: u64 = 0
+    /// `path` ist ein Ordner von `start_stream`; `piece` zählt die gesendeten Stücke.
+    pub pieces: bool = false
+    pub piece: u64 = 0
 }
 
 pub shareable service State {
@@ -22,7 +26,7 @@ pub shareable service State {
     fn next_id() -> u64
     fn begin(conn: u64, move t: Transfer)
     fn progress(conn: u64) -> Option<Transfer>
-    fn advance(conn: u64, n: u64)
+    fn advance(conn: u64, move t: Transfer)
     fn end(conn: u64) -> Option<Transfer>
 }
 
@@ -64,11 +68,9 @@ pub layer State.Live(move cfg: Config, move path: str, move rt: Runtime): State 
     }
     fn begin(conn: u64, move t: Transfer) { shelf.with { mut s => s.transfers.insert(conn, move t) } }
     fn progress(conn: u64) -> Option<Transfer> { shelf.with { s => s.transfers.lookup(conn) } }
-    fn advance(conn: u64, n: u64) {
+    fn advance(conn: u64, move t: Transfer) {
         shelf.with { mut s =>
-            if s.transfers.lookup(conn) is .Some(t) {
-                s.transfers.insert(conn, Transfer { path: t.path.clone(), temp: t.temp, at: t.at + n })
-            }
+            if s.transfers.contains(conn) { s.transfers.insert(conn, move t) }
         }
     }
     fn end(conn: u64) -> Option<Transfer> { shelf.with { mut s => s.transfers.remove(conn) } }

@@ -93,6 +93,46 @@ pub fn install_script(tmp: str, dest: str) -> str {
     "if [ -e $d ]; then cat $t > $d && rm -f $t; else mv -f -- $t $d && chmod 0644 -- $d; fi"
 }
 
+/// Zwischendatei eines Uploads, versteckt im Zielordner: so muss am Ende nichts kopiert werden.
+pub fn part_path(dir: str, id: str) -> str { join(dir, ".pcoverlay-upload-$id.part") }
+
+/// Ob `id` eine Upload-Kennung ist (16 Hex-Ziffern).
+pub fn upload_id_ok(id: str) -> bool {
+    if id.len() != 16 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+pub const NO_WRITE: i64 = 18
+pub const NO_SPACE: i64 = 19
+pub const BAD_OFFSET: i64 = 20
+
+/// Prüft das Ziel und gibt aus, wie viele Bytes schon da sind.
+pub fn upload_begin_script(dir: str, dest: str, part: str, total: u64) -> str {
+    let d = quote(dir)
+    let p = quote(part)
+    "[ -d ${quote(dest)} ] && { echo 'is a directory' >&2; exit 1; }; [ -w $d ] || exit $NO_WRITE; have=$$(stat -c %s -- $p 2>/dev/null || echo 0); free=$$(df -B1 --output=avail -- $d 2>/dev/null | tail -n1); [ -z \"$$free\" ] || [ $$((free + have)) -ge $total ] || exit $NO_SPACE; echo $$have"
+}
+
+/// Hängt `source` (leer = stdin) ab `offset` an. Was danach schon in der Datei steht, stammt von
+/// einem abgebrochenen Versuch und wird verworfen; Wiederholen ist deshalb ungefährlich.
+pub fn upload_append_script(dir: str, part: str, offset: u64, source: str) -> str {
+    let p = quote(part)
+    let from = if source.is_empty() { "" } else { " ${quote(source)}" }
+    "[ -w ${quote(dir)} ] || exit $NO_WRITE; umask 077; have=$$(stat -c %s -- $p 2>/dev/null || echo 0); [ \"$$have\" -ge $offset ] || exit $BAD_OFFSET; truncate -s $offset -- $p && cat$from >> $p"
+}
+
+/// Macht aus der fertigen Zwischendatei die Zieldatei. Besitzer und Rechte einer vorhandenen Datei
+/// werden übernommen; geht das nicht oder ist das Ziel ein Symlink, wird der Inhalt kopiert.
+pub fn upload_finish_script(part: str, dest: str, total: u64) -> str {
+    let p = quote(part)
+    let d = quote(dest)
+    "[ \"$$(stat -c %s -- $p 2>/dev/null)\" = $total ] || exit $BAD_OFFSET; if [ -L $d ]; then cat $p > $d && rm -f $p; elif [ -e $d ]; then { chown --reference=$d -- $p && chmod --reference=$d -- $p && mv -fT -- $p $d; } 2>/dev/null || { cat $p > $d && rm -f $p; }; else chmod 0644 -- $p && mv -fT -- $p $d; fi"
+}
+
 /// Benennt um, ohne ein vorhandenes Ziel zu überschreiben (Exit-Code 17).
 pub fn rename_script(from: str, to: str) -> str {
     let a = quote(from)
@@ -149,6 +189,7 @@ test "Auflistung mit Tabs, Leerzeichen und Symlink-Ordnern" {
 }
 
 test "Pfade" {
+    assert upload_id_ok("0123456789abcdef") && !upload_id_ok("../3456789abcdef") && !upload_id_ok("ab")
     assert clean_path("/a/../b/") == "/b" && clean_path("/..") == "/"
     assert parent_of("/a") == "/" && base_name("/a/b c") == "b c" && join("/", "a") == "/a"
     assert !name_ok("..") && !name_ok("a/b") && name_ok("a b")

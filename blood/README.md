@@ -8,8 +8,8 @@ gleiche `config.json`, aber ein einzelnes Programm ohne Python und `pip`.
 
 ## Bauen und starten
 
-Zum Bauen: Linux x86-64 oder arm64, Clang 16+. Zum Ausführen: `ssh` (OpenSSH 8.4+), `flock`, GNU
-`find`/`tar`/`coreutils` (auf den SSH-Zielen auch, außer `flock` und `ssh`).
+Zum Bauen: Linux x86-64 oder arm64, Clang 16+. Zum Ausführen: `ssh` (OpenSSH 8.4+), `flock`, `setsid`, GNU
+`find`/`tar`/`coreutils` (auf den SSH-Zielen auch, außer `flock`, `setsid` und `ssh`).
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.26/tools/install/install.sh
@@ -30,8 +30,11 @@ Optionen: `--config DATEI`, `--lang de|en|ru|ja|ko|zh`, `--reset`. Tests: `blood
 - SSH läuft über das `ssh` des Systems. Hostschlüssel werden beim ersten Verbinden in `known_hosts`
   neben der `config.json` gemerkt. Ändert sich ein Schlüssel, wird die Verbindung abgelehnt.
 - Verbindungen aus nicht erlaubten Netzen werden sofort geschlossen, statt mit 403 beantwortet.
-- Uploads sind auf 1 GiB pro Datei begrenzt und liegen währenddessen im Arbeitsspeicher, ebenso
-  der Inhalt von ZIP-Downloads. Einzelne Downloads werden gestreamt.
+- Dateigröße: kein festes Limit (an der 256-GiB-Marke getestet). Uploads kommen in 8-MiB-Stücken und
+  landen direkt als `.pcoverlay-upload-….part` im Zielordner. Bricht einer ab, dieselbe Datei einfach
+  noch einmal hochladen: er wird fortgesetzt. Wer das nicht will, löscht die `.part`-Datei.
+- Downloads werden gestreamt, auch per SSH. ZIP-Downloads entstehen dagegen im Arbeitsspeicher und
+  eignen sich nicht für sehr große Dateien.
 
 ## Aufbau
 

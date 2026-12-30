@@ -1,7 +1,8 @@
 /// HTTP-Schnittstelle: Login, Schutz vor fremden Webseiten und alle /api-Routen.
 namespace pcoverlay
 
-pub const MAX_UPLOAD: u64 = 1_073_741_824
+/// Größte Anfrage. Dateien kommen in Stücken von 8 MiB, ihre Gesamtgröße ist nicht begrenzt.
+pub const MAX_BODY: u64 = 16_777_216
 /// Muss samt Rahmen in die 256-KiB-Warteschlange von `http.Outcome.Pull` passen, sonst bricht
 /// der Download ab.
 priv const PULL_CHUNK: u64 = 131_072
@@ -36,6 +37,7 @@ priv const R_SSH_SUDO: u32 = 27
 priv const R_SET_GET: u32 = 28
 priv const R_SET_PORT: u32 = 29
 priv const R_SET: u32 = 30
+priv const R_UPLOAD_BEGIN: u32 = 31
 
 // ---------- Antworten ----------
 
@@ -55,6 +57,8 @@ struct Logs { output: str }
 struct EditFile { path: str, content: str, size: u64, crlf: bool }
 @derive(std.Json)
 struct Uploaded { ok: bool, path: str, size: u64, mode: str }
+@derive(std.Json)
+struct UploadState { have: u64 }
 @derive(std.Json)
 struct Deleted { path: str, ok: bool, error: str }
 @derive(std.Json)
@@ -248,7 +252,7 @@ priv fn temp_file(rt: Runtime) -> str needs { State } { "${rt.dir}/tmp-${State.n
 priv fn remove_quiet(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) ?? () }
 
 /// Streamt `file` als Download an den Browser.
-priv fn send_file(meta: http.RequestMeta, file: str, temp: bool, name: str, mime: str) -> http.Outcome needs { State } {
+priv fn send_file(meta: http.RequestMeta, file: str, temp: bool, pieces: bool, name: str, mime: str) -> http.Outcome needs { State } {
     let enc = ""
     std.enc.push_percent(mut enc, name, std.enc.PercentSet.Component)
     let head = (try {
@@ -256,7 +260,7 @@ priv fn send_file(meta: http.RequestMeta, file: str, temp: bool, name: str, mime
             .with_content_type(mime)?
             .with_header("Content-Disposition", "attachment; filename*=UTF-8''$enc")?
     }).ok() ?? return .Reply(http.Response.status(500))
-    State.begin(meta.conn_id.raw(), Transfer { path: file.clone(), temp })
+    State.begin(meta.conn_id.raw(), Transfer { path: file.clone(), temp, pieces })
     .Pull { head: move head }
 }
 
@@ -391,26 +395,83 @@ priv fn delete_paths(c: Ctx, h: Host, paths: Vec<str>) -> http.Outcome needs { s
     json(DeleteResult { ok: all, results })
 }
 
-priv fn download(c: Ctx, meta: http.RequestMeta, h: Host, path: str) -> http.Outcome needs { State, std.sys.Fs, std.sys.Process } fails { Fail } {
+priv fn download(c: Ctx, meta: http.RequestMeta, h: Host, path: str) -> http.Outcome needs { State, std.sys.Process } fails { Fail } {
     let name = base_name(path)
     let q = quote(path)
-    let check = "[ -f $q ] || { echo ${quote(tr(c.lang, "err.file_not_found"))} >&2; exit 1; }; "
-    if h is .Local {
-        c.must(h, "$check[ -r $q ]", "err.no_access")?
-        return send_file(meta, path, false, name, "application/octet-stream")
+    let check = Job { script: "[ -f $q ] || exit 17; [ -r $q ] || exit $NO_WRITE" }
+    let r = run(c.rt, c.lang, h, check)?
+    let sudo = !r.ok() && h.can_sudo()
+    if sudo { r = run(c.rt, c.lang, h, Job { script: check.script.clone(), sudo: true })? }
+    if r.code == 17 { fail c.fail_with(404, "err.file_not_found") }
+    if !r.ok() { fail c.fail_with(403, "err.no_access") }
+    if h is .Local { return send_file(meta, path, false, false, name, "application/octet-stream") }
+    let dir = temp_file(c.rt)
+    if !start_stream(c.rt, h, Job { script: "cat -- $q", sudo }, dir) { fail c.fail_with(500, "err.no_access") }
+    send_file(meta, dir, true, true, name, "application/octet-stream")
+}
+
+/// Ziel eines Uploads aus der Anfrage: Ordner, Zieldatei, Zwischendatei, Gesamtgröße.
+priv struct UploadTo {
+    dir: str
+    dest: str
+    part: str
+    total: u64
+}
+
+priv fn upload_to(c: Ctx, req: http.Request) -> UploadTo fails { Fail } {
+    let dir = c.path(query(req, "path"))?
+    let name = base_name(query(req, "name").replace("\\", "/"))
+    let id = query(req, "id")
+    if !name_ok(name) || !upload_id_ok(id) { fail c.fail_with(400, "err.invalid_name") }
+    let total = std.num.parse_u64(query(req, "total")) ?? fail c.fail_with(400, "err.save_failed")
+    UploadTo { dest: join(dir, name), part: part_path(dir, id), dir, total }
+}
+
+priv fn upload_error(c: Ctx, r: Ran) -> Fail {
+    if r.code == NO_WRITE { return c.fail_with(403, "err.no_write_dir") }
+    if r.code == NO_SPACE { return c.fail_with(507, "err.no_space") }
+    let why = r.err.trim().clone()
+    Fail { status: if r.code == BAD_OFFSET { 409 } else { 400 }, msg: if why.is_empty() { tr(c.lang, "err.save_failed") } else { why } }
+}
+
+/// Beginnt einen Upload oder setzt ihn fort: antwortet mit den schon vorhandenen Bytes.
+priv fn upload_begin(c: Ctx, h: Host, u: UploadTo) -> http.Outcome needs { std.sys.Process } fails { Fail } {
+    c.must(h, "[ -d ${quote(u.dir)} ]", "err.target_dir_invalid")?
+    let r = c.exec(h, upload_begin_script(u.dir, u.dest, u.part, u.total))?
+    if !r.ok() { fail upload_error(c, r) }
+    json(UploadState { have: std.num.parse_u64(r.text().trim()) ?? 0 })
+}
+
+/// Nimmt ein Stück ab `offset` an und stellt die Datei fertig, sobald alles da ist.
+priv fn upload_piece(c: Ctx, h: Host, u: UploadTo, offset: u64, data: [u8]) -> http.Outcome needs { State, std.sys.Fs, std.sys.Process } fails { Fail } {
+    let end = offset.checked_add(data.len()) ?? fail c.fail_with(400, "err.save_failed")
+    if end > u.total { fail c.fail_with(400, "err.save_failed") }
+    let local = temp_file(c.rt)
+    defer remove_quiet(local)
+    write_private(local, data, 384) catch {
+        std.sys.IoError { kind, .. } => fail Fail { status: 500, msg: tr1(c.lang, "err.tmp_write", "err", "$kind") }
     }
-    let tmp = temp_file(c.rt)
-    let r = run_or_sudo(c.rt, c.lang, h, Job { script: "${check}cat -- $q", stdout: tmp.clone(), timeout_s: 3600 }) catch {
-        e => {
-            remove_quiet(tmp)
-            fail e
+    let mode = "direct"
+    let r = run(c.rt, c.lang, h, Job { script: upload_append_script(u.dir, u.part, offset, ""), stdin: local.clone(), timeout_s: 1800 })?
+    if r.code == NO_WRITE && h.can_sudo() {
+        // stdin gehört hier dem sudo-Passwort, deshalb kommt das Stück erst nach /tmp
+        mode = "sudo"
+        let staged = "/tmp/${base_name(u.part)}"
+        let q = quote(staged)
+        r = run(c.rt, c.lang, h, Job { script: "umask 077; rm -f -- $q; set -C; cat > $q", stdin: local.clone(), timeout_s: 1800 })?
+        if r.ok() {
+            r = run(c.rt, c.lang, h, Job { script: upload_append_script(u.dir, u.part, offset, staged), sudo: true, timeout_s: 1800 })?
         }
+        let _ = run(c.rt, c.lang, h, Job { script: "rm -f -- $q" })?
     }
-    if !r.ok() {
-        remove_quiet(tmp)
-        fail Fail { status: 400, msg: r.err.trim().clone() }
+    if !r.ok() { fail upload_error(c, r) }
+    if end == u.total {
+        // Kopieren (Symlink, fremder Besitzer) kann bei großen Dateien dauern
+        let script = upload_finish_script(u.part, u.dest, u.total)
+        let done = run(c.rt, c.lang, h, Job { script, sudo: mode == "sudo", timeout_s: 43_200 })?
+        if !done.ok() { fail upload_error(c, done) }
     }
-    send_file(meta, tmp, true, name, "application/octet-stream")
+    json(Uploaded { ok: true, path: u.dest.clone(), size: end, mode })
 }
 
 priv fn download_zip(c: Ctx, meta: http.RequestMeta, h: Host, paths: Vec<str>) -> http.Outcome needs { State, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fail } {
@@ -436,7 +497,7 @@ priv fn download_zip(c: Ctx, meta: http.RequestMeta, h: Host, paths: Vec<str>) -
         std.sys.IoError { kind, .. } => fail Fail { status: 500, msg: tr1(c.lang, "err.zip_failed", "err", "$kind") }
     }
     let secs = std.sys.Clock.wall().ns / 1_000_000_000
-    send_file(meta, file, true, "pcoverlay-$secs.zip", "application/zip")
+    send_file(meta, file, true, false, "pcoverlay-$secs.zip", "application/zip")
 }
 
 priv fn edit_file(c: Ctx, h: Host, path: str) -> http.Outcome needs { std.sys.Process } fails { Fail } {
@@ -548,15 +609,10 @@ priv fn dispatch(c: Ctx, meta: http.RequestMeta, req: http.Request) -> http.Outc
         }
         R_DOWNLOAD => download(c, meta, c.host(overlay)?, c.path(query(req, "path"))?)?
         R_ZIP => download_zip(c, meta, c.host(overlay)?, list_of(body_of(req)?, "paths"))?
+        R_UPLOAD_BEGIN => upload_begin(c, c.host(overlay)?, upload_to(c, req)?)?
         R_UPLOAD => {
-            let h = c.host(overlay)?
-            let dir = c.path(query(req, "path"))?
-            let name = base_name(query(req, "name").replace("\\", "/"))
-            if !name_ok(name) { fail c.fail_with(400, "err.invalid_name") }
-            c.must(h, "[ -d ${quote(dir)} ]", "err.target_dir_invalid")?
-            let dest = join(dir, name)
-            let mode = put_file(c, h, req.body_bytes(), dest)?
-            json(Uploaded { ok: true, path: dest, size: req.body_bytes().len(), mode })
+            let offset = std.num.parse_u64(query(req, "offset")) ?? fail c.fail_with(400, "err.save_failed")
+            upload_piece(c, c.host(overlay)?, upload_to(c, req)?, offset, req.body_bytes())?
         }
         R_DELETE => delete_paths(c, c.host(overlay)?, list_of(body_of(req)?, "paths"))?
         R_RENAME => {
@@ -665,9 +721,27 @@ pub layer Worker: http.WorkerHandler needs {
     }
 }
 
+/// Dateiname des Stücks `n`, wie `split -a 8 -d` ihn vergibt.
+pub fn piece_path(dir: str, n: u64) -> str {
+    let digits = "$n"
+    let zeros = "00000000"
+    "$dir/${zeros[std.num.min(digits.len(), 8)..]}$digits"
+}
+
+/// Hängt bis zu `PULL_CHUNK` Bytes ab `at` an `out` an; 0 am Dateiende.
+priv fn read_some(path: str, at: u64, mut out: std.bytes.Bytes) -> Option<u64> needs { std.sys.Fs } {
+    (try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
+        let left = if size > at { size - at } else { 0 }
+        if left == 0 { 0 } else { std.sys.Fs.read_at(fd, at, std.num.min(left, PULL_CHUNK), mut out)? }
+    }).ok()
+}
+
 pub layer Web: http.Exchange needs { State, std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        let small = http.BodyPlan.Worker { max_bytes: .Some(8_388_608) }
+        let small = http.BodyPlan.Worker { max_bytes: .Some(MAX_BODY) }
         b.add_with_plan(.Get, "/", R_INDEX, small)?
         b.add_with_plan(.Get, "/api/overlays", R_OVERLAYS, small)?
         b.add_with_plan(.Get, "/api/system", R_SYSTEM, small)?
@@ -684,7 +758,8 @@ pub layer Web: http.Exchange needs { State, std.sys.Fs } {
         b.add_with_plan(.Post, "/api/files/save", R_SAVE, small)?
         b.add_with_plan(.Get, "/api/files/download", R_DOWNLOAD, small)?
         b.add_with_plan(.Post, "/api/files/download_zip", R_ZIP, small)?
-        b.add_with_plan(.Post, "/api/files/upload", R_UPLOAD, .Worker { max_bytes: .Some(MAX_UPLOAD) })?
+        b.add_with_plan(.Get, "/api/files/upload", R_UPLOAD_BEGIN, small)?
+        b.add_with_plan(.Post, "/api/files/upload", R_UPLOAD, small)?
         b.add_with_plan(.Post, "/api/files/delete", R_DELETE, small)?
         b.add_with_plan(.Post, "/api/files/rename", R_RENAME, small)?
         b.add_with_plan(.Post, "/api/files/mkdir", R_MKDIR, small)?
@@ -719,20 +794,35 @@ pub layer Web: http.Exchange needs { State, std.sys.Fs } {
     fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
         let conn = meta.conn_id.raw()
         let t = State.progress(conn) ?? return .Abort
-        let got = (try {
-            let fd = std.sys.Fs.open(t.path, std.sys.OpenHow.Read)?
-            defer std.sys.Fs.close_quiet(move fd)
-            let size = std.sys.Fs.size(fd)?
-            let left = if size > t.at { size - t.at } else { 0 }
-            if left == 0 { 0 } else { std.sys.Fs.read_at(fd, t.at, std.num.min(left, PULL_CHUNK), mut out)? }
-        }).ok() ?? return .Abort
-        if got == 0 { return .Done }
-        State.advance(conn, got)
+        if !t.pieces {
+            let got = read_some(t.path, t.at, mut out) ?? return .Abort
+            if got == 0 { return .Done }
+            t.at += got
+            State.advance(conn, t)
+            return .More
+        }
+        let file = piece_path(t.path, t.piece)
+        if !(std.sys.Fs.exists(file) ?? false) {
+            // Erst "done" lesen, dann noch einmal nachsehen: das letzte Stück kann gerade gekommen sein
+            let code = (try std.sys.Fs.read_text("${t.path}/done")).ok() ?? return .Wait
+            if std.sys.Fs.exists(file) ?? false { return .More }
+            return if code.trim() == "0" { .Done } else { .Abort }
+        }
+        let got = read_some(file, t.at, mut out) ?? return .Abort
+        t.at += got
+        if got < PULL_CHUNK {
+            remove_quiet(file)
+            t.piece += 1
+            t.at = 0
+        }
+        State.advance(conn, t)
         .More
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
-        if State.end(meta.conn_id.raw()) is .Some(t) && t.temp { remove_quiet(t.path) }
+        if State.end(meta.conn_id.raw()) is .Some(t) && t.temp {
+            if t.pieces { std.sys.Fs.remove_tree(t.path) ?? () } else { remove_quiet(t.path) }
+        }
     }
 }
 
@@ -743,4 +833,8 @@ test "Anfragen fremder Webseiten werden erkannt" {
     assert cross_site(.None, .Some("null"), "a:1")
     assert cross_site(.Some("same-site"), .Some("http://a:1"), "a:1")
     assert !cross_site(.Some("same-origin"), .Some("https://x"), "a:1")
+}
+
+test "Stücknamen wie von split" {
+    assert piece_path("/d", 0) == "/d/00000000" && piece_path("/d", 65536) == "/d/00065536"
 }

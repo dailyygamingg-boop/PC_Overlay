@@ -243,8 +243,9 @@ priv fn serve(cfg: Config, path: str, rt: Runtime) needs { std.sys.Host, std.sys
     let addr = socket_addr(cfg.bind_ip, cfg.port)?
     let options = http.ServerConfig {
         // read_progress_ms begrenzt Pausen, idle_ms die ganze Anfrage (große Uploads)
-        config: http.Config { max_body: MAX_UPLOAD, max_head: 32_768, max_headers: 64, idle_ms: 3_600_000, read_progress_ms: 60_000 },
+        config: http.Config { max_body: MAX_BODY, max_head: 32_768, max_headers: 64, idle_ms: 3_600_000, read_progress_ms: 60_000 },
         max_conns: 256,
+        tick_ms: .Some(20), // weckt Downloads, die auf das nächste Stück warten
         drain_ms: 1000,
     }
     let signals = std.sys.Signals.open([.Int, .Term])?
