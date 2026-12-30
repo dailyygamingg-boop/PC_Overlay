@@ -23,7 +23,7 @@ im lokalen Netz. Einzelne Python-Datei, keine externen Dienste.
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install fastapi uvicorn paramiko psutil
+pip install fastapi uvicorn paramiko psutil python-multipart
 python3 pcoverlay.py
 ```
 
@@ -61,7 +61,7 @@ on a local network. Single Python file, no external services.
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install fastapi uvicorn paramiko psutil
+pip install fastapi uvicorn paramiko psutil python-multipart
 python3 pcoverlay.py
 ```
 
@@ -107,7 +107,7 @@ python3 -m venv .venv
 
 source .venv/bin/activate
 
-pip install fastapi uvicorn paramiko psutil
+pip install fastapi uvicorn paramiko psutil python-multipart
 python3 pcoverlay.py
 ```
 
@@ -161,7 +161,7 @@ python3 -m venv .venv
 
 source .venv/bin/activate
 
-pip install fastapi uvicorn paramiko psutil
+pip install fastapi uvicorn paramiko psutil python-multipart
 
 python3 pcoverlay.py
 
@@ -212,7 +212,7 @@ python3 -m venv .venv
 
 source .venv/bin/activate
 
-pip install fastapi uvicorn paramiko psutil
+pip install fastapi uvicorn paramiko psutil python-multipart
 python3 pcoverlay.py
 
 ```
@@ -269,7 +269,7 @@ python3 -m venv .venv
 
 source .venv/bin/activate
 
-pip install fastapi uvicorn paramiko psutil
+pip install fastapi uvicorn paramiko psutil python-multipart
 
 python3 pcoverlay.py
 
